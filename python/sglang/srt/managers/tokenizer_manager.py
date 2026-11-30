@@ -507,6 +507,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             on_recovered=self.request_recovery.resume
             if self.request_recovery
             else None,
+            on_route_changed=lambda mask: self.update_control_communicator_fan_out(
+                sum(mask)
+            ),
         )
 
     async def _async_send_to_dpc(

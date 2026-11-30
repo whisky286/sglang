@@ -52,12 +52,14 @@ class FaultToleranceManager:
         send_to_dpc,
         on_incident=None,
         on_recovered=None,
+        on_route_changed=None,
     ):
         self.server_args = server_args
         self.send_to_scheduler = send_to_scheduler
         self.send_to_dpc = send_to_dpc
         self.on_incident = on_incident
         self.on_recovered = on_recovered
+        self.on_route_changed = on_route_changed
         self.state = FaultToleranceState(
             dp_size=server_args.dp_size,
             strategy=server_args.fault_tolerance_on_error_strategy,
@@ -82,6 +84,12 @@ class FaultToleranceManager:
             )
         self.event_loop = loop
         self.asyncio_tasks = set()
+
+    def notify_route_changed(self) -> None:
+        # Control-plane FanOutCommunicators were built for the launch-time DP
+        # width; resync their expected response count with the committed mask.
+        if self.on_route_changed is not None:
+            self.on_route_changed(list(self._route_dp_mask))
 
     def status(self) -> tuple[int, dict]:
         body = self.state.status_response()
@@ -212,6 +220,7 @@ class FaultToleranceManager:
         if route_dp_mask == self._route_dp_mask:
             return None
         self._route_dp_mask = list(route_dp_mask)
+        self.notify_route_changed()
         return ActiveRanksOutput(status=route_dp_mask)
 
     def _auto_recover_ready_dps(self) -> List[int]:
@@ -400,6 +409,7 @@ class FaultToleranceManager:
             )
             await asyncio.wait_for(future, timeout=timeout_sec)
             self._route_dp_mask = list(route_dp_mask)
+            self.notify_route_changed()
         finally:
             self._pending_active_rank_updates.pop(request_id, None)
 

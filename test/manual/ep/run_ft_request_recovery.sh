@@ -72,6 +72,7 @@ exec 9> "artifacts/ft_request_recovery/port-$PORT.lock"
 flock -n 9 || { fail "another validation owns port $PORT"; exit 2; }
 [ -z "$(ss -ltnH "sport = :$PORT")" ] || { fail "port $PORT is already in use"; exit 2; }
 OUTPUT=${OUTPUT:-artifacts/ft_request_recovery/run-$(date +%Y%m%d-%H%M%S)-$$}
+[ ! -e "$OUTPUT" ] || { fail "output directory already exists: $OUTPUT (each run keeps a separate evidence trail). Choose a new --output, or omit it for an auto run-<timestamp> dir"; exit 2; }
 mkdir "$OUTPUT"
 OUTPUT=$(cd "$OUTPUT" && pwd)
 BASE_URL="http://127.0.0.1:$PORT"
@@ -154,7 +155,7 @@ start_server() {
     --trust-remote-code --host 127.0.0.1 --port "$PORT"
   )
   if [ "$DEVICE" = npu ]; then
-    args+=(--attention-backend ascend --elastic-ep-backend mc2 --moe-a2a-backend deepep)
+    args+=(--attention-backend ascend --elastic-ep-backend mc2 --moe-a2a-backend deepep --enable-dp-attention-local-control-broadcast)
   else
     args+=(--elastic-ep-backend mooncake --moe-a2a-backend mooncake --disable-custom-all-reduce)
     [ -z "${MOONCAKE_IB_DEVICE:-}" ] || args+=(--mooncake-ib-device "$MOONCAKE_IB_DEVICE")
