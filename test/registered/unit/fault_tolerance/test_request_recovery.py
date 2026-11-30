@@ -942,6 +942,69 @@ class TestSchedulerReplayHooks(CustomTestCase):
 
 
 class TestRecoveryControl(CustomTestCase):
+    def test_control_requests_reach_all_local_broadcast_leaders(self):
+        path = "python/sglang/srt/managers/data_parallel_controller.py"
+        tree = ast.parse((ROOT / path).read_text())
+        cls = next(
+            n for n in tree.body if getattr(n, "name", None) == "DataParallelController"
+        )
+        init = next(n for n in cls.body if getattr(n, "name", None) == "__init__")
+        # Run the real launch/control branch without creating Scheduler processes.
+        setup = next(
+            n
+            for n in init.body
+            if isinstance(n, ast.If)
+            and isinstance(n.test, ast.Attribute)
+            and n.test.attr == "enable_dp_attention"
+        )
+        send = Mock()
+        ns = extract(
+            path,
+            {"send_control_message"},
+            {"sock_send": send},
+            cls="DataParallelController",
+        )
+        for dp_attention, local, joiner, ft in (
+            (True, False, False, False),
+            (True, True, False, False),
+            (True, False, True, False),
+            (True, False, False, True),
+            (False, False, False, False),
+        ):
+            with self.subTest(
+                dp_attention=dp_attention, local=local, joiner=joiner, ft=ft
+            ):
+                args = SimpleNamespace(
+                    enable_dp_attention=dp_attention,
+                    enable_dp_attention_local_control_broadcast=local,
+                    is_ep_scale_joiner=joiner,
+                    enable_fault_tolerance=ft,
+                    tp_size=4,
+                )
+                controller = SimpleNamespace(
+                    launch_dp_attention_schedulers=Mock(),
+                    launch_dp_schedulers=Mock(),
+                    workers=[Mock() for _ in range(4)],
+                )
+                exec(
+                    compile(ast.Module(body=[setup], type_ignores=[]), path, "exec"),
+                    {"self": controller, "server_args": args, "port_args": Mock()},
+                )
+                for active in ([0, 1, 2, 3], [0, 2, 3], [0, 3]):
+                    send.reset_mock()
+                    controller._active_workers = active
+                    request = Mock()
+                    ns["send_control_message"](controller, request)
+                    expected = (
+                        active
+                        if not dp_attention or local or joiner or ft
+                        else active[:1]
+                    )
+                    self.assertEqual(
+                        [call.args[0] for call in send.call_args_list],
+                        [controller.workers[rank] for rank in expected],
+                    )
+
     async def scenario(self, fail=False, lost_survivor=False, next_epoch_fault=False):
         ns = {
             "asyncio": asyncio,
