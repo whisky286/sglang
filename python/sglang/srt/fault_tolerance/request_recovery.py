@@ -356,6 +356,7 @@ class RequestRecoveryCoordinator:
             request_timeout=args.ft_request_timeout,
         )
         self._expiry_task = None
+        self.frozen = False
 
     def weight_key(self):
         return (self.manager.model_path, self.manager.server_args.weight_version)
@@ -373,7 +374,8 @@ class RequestRecoveryCoordinator:
             payload,
             epoch=self.manager.fault_tolerance.state.membership_epoch,
             weight_key=self.weight_key(),
-            paused=self.manager.fault_tolerance.should_reject_admission(),
+            paused=self.frozen
+            or self.manager.fault_tolerance.should_reject_admission(),
             lifetime_elapsed=elapsed,
         )
         if self._expiry_task is None:
@@ -381,6 +383,9 @@ class RequestRecoveryCoordinator:
         return wire
 
     def freeze(self):
+        # SchedulerFault may arrive before the separate rank-fault notification.
+        # Stop admission/dispatch as soon as either channel reports a fault.
+        self.frozen = True
         retired = self.journal.freeze()
         if retired:
             self.retire(retired)
@@ -388,12 +393,16 @@ class RequestRecoveryCoordinator:
 
     async def resume(self):
         manager = self.manager
+        self.frozen = False  # Called only after membership and routing commit.
         for rid in list(self.journal.records):
-            if manager.fault_tolerance.should_reject_admission():
+            if self.frozen or manager.fault_tolerance.should_reject_admission():
                 return
             record = self.journal.records.get(rid)
             state = manager.rid_to_state.get(rid)
-            if record is None or state is None or record.paused_at is None:
+            if state is None:
+                self.finish(rid)
+                continue
+            if record is None or record.paused_at is None:
                 continue
             try:
                 wire = self.journal.resume(

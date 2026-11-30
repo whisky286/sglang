@@ -106,15 +106,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 status() {
-  curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS "$BASE_URL/fault_tolerance/status" -o "$CASE_DIR/status.tmp" &&
+  curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS "$BASE_URL/fault_tolerance/status" -o "$CASE_DIR/status.tmp" 2>> "$CASE_DIR/status-errors.log" &&
     mv "$CASE_DIR/status.tmp" "$CASE_DIR/status.json"
 }
 
 wait_status() {
-  local condition=$1 limit=$2 started=$SECONDS
+  local condition=$1 limit=$2 started=$SECONDS next_log=$((SECONDS + 10))
   while [ $((SECONDS - started)) -lt "$limit" ]; do
     ft_same_process "$SERVER_PID" "$SERVER_TICKS" || { fail "server exited while waiting"; return 1; }
     if status && jq -e "$condition" "$CASE_DIR/status.json" >/dev/null; then return 0; fi
+    if [ "$SECONDS" -ge "$next_log" ]; then
+      log "$CASE: waiting for status ($((SECONDS-started))s / ${limit}s)"
+      next_log=$((SECONDS + 10))
+    fi
     sleep 0.2
   done
   fail "status timeout: $condition"
@@ -250,6 +254,13 @@ inject_and_shrink() {
   condition="all(.ranks[]; if .rank==$rank then .state==\"dead\" else .state!=\"healthy\" end) and .request_recovery.paused_requests==4"
   wait_status "$condition" "$STATUS_TIMEOUT"
   cp "$CASE_DIR/status.json" "$CASE_DIR/paused-$round.json"
+  local probe http
+  probe=$(jq -n --arg text "$PROMPT" '{rid:"ft-admission-probe",text:$text,sampling_params:{temperature:0,max_new_tokens:16}}')
+  http=$(curl --noproxy '*' --connect-timeout 5 --max-time 10 -sS \
+    "$BASE_URL/generate" -H 'Content-Type: application/json' -d "$probe" \
+    -o "$CASE_DIR/admission-$round.json" -w '%{http_code}')
+  printf '%s\n' "$http" > "$CASE_DIR/admission-$round.http"
+  [ "$http" = 503 ] || { fail "new request was accepted during FT pause (HTTP $http)"; return 1; }
   if [ "$CASE" = cancel ]; then
     CANCEL_ID=$(jq -r --argjson rank "$rank" '.request_recovery.active[] | select(.dp_rank==$rank) | .id' "$CASE_DIR/before-fault-$round.json" | head -n 1)
     [ -n "$CANCEL_ID" ] || { fail "no request proven on victim"; return 1; }

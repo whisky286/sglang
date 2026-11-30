@@ -154,14 +154,16 @@ class FaultToleranceState:
     def observe_process_active_ranks(
         self, ranks: Iterable[int], *, active: bool
     ) -> None:
+        ranks = [rank for rank in ranks if 0 <= rank < self.global_rank_count]
         for rank in ranks:
-            if 0 <= rank < self.global_rank_count:
-                self.process_alive_global_rank_mask[rank] = active
+            self.process_alive_global_rank_mask[rank] = active
         if not active:
-            self.pending_recovery_global_ranks.update(
-                rank for rank in ranks if 0 <= rank < self.global_rank_count
-            )
-            self.cluster_paused = True
+            self.pending_recovery_global_ranks.update(ranks)
+            if any(
+                self.expected_dp_mask[rank // self.global_ranks_per_dp]
+                for rank in ranks
+            ):
+                self.cluster_paused = True
 
     def observe_native_active_dp_mask(self, active_dp_mask: List[bool]) -> None:
         # ActiveRanksOutput is a DP-rank mask at the FT boundary. A true DP bit
@@ -175,7 +177,11 @@ class FaultToleranceState:
                 )
 
     def observe_rank_fault(self, rank: int) -> None:
-        if self.strategy == "pause" and 0 <= rank < self.dp_size:
+        if (
+            self.strategy == "pause"
+            and 0 <= rank < self.dp_size
+            and self.expected_dp_mask[rank]
+        ):
             self.unhealthy_dp_ranks.add(rank)
             self.cluster_paused = True
 

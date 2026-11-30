@@ -71,6 +71,7 @@ class FaultToleranceManager:
         self._watchdog_leases: Dict[int, Tuple[float, Tuple[int, ...]]] = {}
         self._watchdog_lease_task: Optional[asyncio.Task] = None
         self._route_dp_mask = [True] * server_args.dp_size
+        self._commit_fault_ranks: set[int] = set()
 
     def bind_event_loop(self, loop) -> None:
         if self.event_loop is loop:
@@ -140,10 +141,13 @@ class FaultToleranceManager:
             return 400, ft_failure("retry_requires_all_expected_processes_alive")
 
         st.ft_operation_in_progress = True
+        self._commit_fault_ranks.clear()
         await self._send_command_collect(
             command="retry", target_ranks=st.expected_dp_ranks(), timeout_sec=timeout
         )
+        self._check_replay_membership(st.expected_dp_mask)
         await self._publish_route_dp_mask(st.expected_dp_mask, timeout)
+        self._check_replay_membership(st.expected_dp_mask)
         return 200, st.finish_retry()
 
     async def _apply_scale_down(
@@ -166,6 +170,7 @@ class FaultToleranceManager:
             return 400, ft_failure("cannot_scale_down_all_expected_ranks")
 
         st.ft_operation_in_progress = True
+        self._commit_fault_ranks.clear()
         await self._shutdown_dp_processes(requested, timeout)
         await self._send_command_collect(
             command="scale_down",
@@ -177,8 +182,22 @@ class FaultToleranceManager:
                 candidate_dp_mask
             ),
         )
+        self._check_replay_membership(candidate_dp_mask)
         await self._publish_route_dp_mask(candidate_dp_mask, timeout)
+        self._check_replay_membership(candidate_dp_mask)
         return 200, st.finish_scale_down(requested)
+
+    def _check_replay_membership(self, candidate_dp_mask):
+        if not getattr(self.server_args, "enable_ft_request_recovery", False):
+            return
+        alive = self.state.process_alive_dp_mask()
+        failed = [
+            rank
+            for rank, expected in enumerate(candidate_dp_mask)
+            if expected and (not alive[rank] or rank in self._commit_fault_ranks)
+        ]
+        if failed:
+            raise RuntimeError(f"FT survivors failed before request replay: {failed}")
 
     def validate_routed_rank(self, rank: int) -> None:
         if not 0 <= rank < len(self._route_dp_mask) or not self._route_dp_mask[rank]:
@@ -321,6 +340,17 @@ class FaultToleranceManager:
             future.set_exception(RuntimeError(output.message))
 
     def handle_rank_fault(self, event: FaultToleranceRankFaultOutput) -> None:
+        if (
+            getattr(self.server_args, "enable_ft_request_recovery", False)
+            and self.state.ft_operation_in_progress
+            and getattr(event, "request_epoch", None) == self.state.membership_epoch + 1
+        ):
+            # Schedulers advance epoch before their ACK reaches the frontend.
+            # A fault in that new epoch must veto commit, rather than be dropped.
+            self._commit_fault_ranks.add(event.rank)
+            if self.on_incident is not None:
+                self.on_incident()
+            return
         if self._stale_request_epoch(event):
             return
         self.state.observe_rank_fault(event.rank)

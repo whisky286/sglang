@@ -85,6 +85,20 @@ def checkpoint(ids=(65,), pending=0):
 
 
 class TestRequestRecovery(CustomTestCase):
+    def test_removed_rank_notifications_do_not_pause_committed_membership(self):
+        state = FaultToleranceState(dp_size=4, strategy="pause", global_rank_count=4)
+        state.observe_process_active_ranks([1], active=False)
+        state.finish_scale_down([1])
+        for ranks in ([1], iter([1]), [-1, 4]):
+            state.observe_process_active_ranks(ranks, active=False)
+        state.observe_rank_fault(1)
+        self.assertFalse(state.cluster_paused)
+        self.assertFalse(state.has_incident())
+        self.assertFalse(state.should_reject_admission([True, False, True, True]))
+        state.observe_process_active_ranks([2], active=False)
+        self.assertTrue(state.cluster_paused)
+        self.assertTrue(state.has_incident())
+
     def test_snapshot_preserves_inputs_without_copying_live_tracing(self):
         class LiveTiming:
             def __deepcopy__(self, memo):
@@ -262,7 +276,8 @@ class TestRequestRecovery(CustomTestCase):
         nodes = [
             n
             for n in tree.body
-            if getattr(n, "name", None) in {
+            if getattr(n, "name", None)
+            in {
                 "BaseReq",
                 "BaseBatchReq",
                 "TokenizedGenerateReqInput",
@@ -476,6 +491,103 @@ class Output(SimpleNamespace):
 
 
 class TestTokenizerRecovery(CustomTestCase):
+    def test_frozen_output_channel_rejects_new_requests_before_rank_report(self):
+        class HTTPException(Exception):
+            def __init__(self, status_code, detail):
+                self.status_code = status_code
+                self.detail = detail
+
+        async def scenario():
+            obj = self.ns["GenerateReqInput"]()
+            obj.rid = "new-request"
+            obj.is_single = True
+            obj.routed_dp_rank = None
+            obj.normalize_batch_and_arguments = Mock()
+            manager = SimpleNamespace(
+                auto_create_handle_loop=Mock(),
+                _set_default_priority=Mock(),
+                request_recovery=SimpleNamespace(frozen=True),
+                rid_to_state={},
+                fault_tolerance=SimpleNamespace(should_reject_admission=lambda: False),
+            )
+            with patch.dict(
+                self.ns,
+                {
+                    "fastapi": SimpleNamespace(HTTPException=HTTPException),
+                    "ft_failure": lambda message: {"message": message},
+                },
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    await self.ns["generate_request"](manager, obj).__anext__()
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertEqual(manager.rid_to_state, {})
+
+        asyncio.run(scenario())
+
+    def test_old_generator_cleanup_cannot_remove_a_reused_public_id(self):
+        old = SimpleNamespace(rid="public", is_single=True)
+        current = SimpleNamespace(obj=SimpleNamespace(rid="public", is_single=True))
+        recovery = SimpleNamespace(
+            journal=SimpleNamespace(
+                records={"public": SimpleNamespace(execution_id="new")}
+            ),
+            finish=Mock(),
+        )
+        manager = SimpleNamespace(
+            rid_to_state={"public": current},
+            request_recovery=recovery,
+            _dispatch_to_scheduler=Mock(),
+        )
+        self.ns["_discard_pending_req_states"](manager, old)
+        self.assertIs(manager.rid_to_state["public"], current)
+        recovery.finish.assert_not_called()
+        manager._dispatch_to_scheduler.assert_not_called()
+        self.ns["_discard_pending_req_states"](manager, current.obj)
+        self.assertNotIn("public", manager.rid_to_state)
+        recovery.finish.assert_called_once_with("public")
+        self.assertEqual(manager._dispatch_to_scheduler.call_args.args[0].rid, "new")
+
+    def test_abort_notification_freezes_dispatch_before_rank_status_arrives(self):
+        async def scenario():
+            args = SimpleNamespace(
+                ft_request_recovery_max_requests=128,
+                ft_request_recovery_max_tokens=262144,
+                ft_request_recovery_max_retries=2,
+                ft_request_recovery_timeout=600,
+                ft_request_timeout=1800,
+                weight_version="v1",
+            )
+            manager = SimpleNamespace(
+                model_path="m",
+                server_args=args,
+                rid_to_state={},
+                fault_tolerance=SimpleNamespace(
+                    state=SimpleNamespace(membership_epoch=0),
+                    should_reject_admission=lambda: False,
+                ),
+                _send_one_request=Mock(),
+            )
+            recovery = RequestRecoveryCoordinator(manager, retire=Mock())
+            recovery.prepare(payload("first"))
+            recovery.freeze()
+            self.assertTrue(recovery.frozen)
+            # A request admitted earlier can finish tokenization after the fault.
+            self.assertIsNone(recovery.prepare(payload("second")))
+            self.assertFalse(recovery.journal.executions)
+            for rid in ("first", "second"):
+                manager.rid_to_state[rid] = SimpleNamespace(time_stats=Mock())
+            manager.fault_tolerance.state.membership_epoch = 1
+            # Another fault arrives on the output channel during replay.
+            manager._send_one_request.side_effect = lambda *a, **kw: recovery.freeze()
+            await recovery.resume()
+            self.assertEqual(manager._send_one_request.call_count, 1)
+            self.assertTrue(recovery.frozen)
+            self.assertEqual(recovery.journal.records["second"].retries, 0)
+            recovery._expiry_task.cancel()
+            await asyncio.gather(recovery._expiry_task, return_exceptions=True)
+
+        asyncio.run(scenario())
+
     @classmethod
     def setUpClass(cls):
         ns = {
@@ -503,6 +615,7 @@ class TestTokenizerRecovery(CustomTestCase):
                 "abort_request",
                 "_discard_pending_req_states",
                 "create_abort_task",
+                "generate_request",
             },
             ns,
             cls="TokenizerManager",
@@ -829,7 +942,7 @@ class TestSchedulerReplayHooks(CustomTestCase):
 
 
 class TestRecoveryControl(CustomTestCase):
-    async def scenario(self, fail=False):
+    async def scenario(self, fail=False, lost_survivor=False, next_epoch_fault=False):
         ns = {
             "asyncio": asyncio,
             "dataclasses": dataclasses,
@@ -869,6 +982,12 @@ class TestRecoveryControl(CustomTestCase):
             events.append("route_committed")
             if fail:
                 raise RuntimeError("route ack missing")
+            if lost_survivor:
+                manager.observe_process_active_ranks(Output(ranks=[2], active=False))
+            if next_epoch_fault:
+                manager.handle_rank_fault(
+                    Output(rank=2, message="new fault", request_epoch=1)
+                )
 
         async def recovered():
             self.assertEqual(manager.state.membership_epoch, 1)
@@ -878,7 +997,7 @@ class TestRecoveryControl(CustomTestCase):
         manager._publish_route_dp_mask = publish
         manager.on_recovered = AsyncMock(side_effect=recovered)
         manager._failstop = Mock(side_effect=RuntimeError("failstop"))
-        if fail:
+        if fail or lost_survivor or next_epoch_fault:
             with self.assertRaisesRegex(RuntimeError, "failstop"):
                 await manager.apply(
                     {"instruction": "scale_down", "params": {"ranks": [1]}}
@@ -904,6 +1023,12 @@ class TestRecoveryControl(CustomTestCase):
 
     def test_failed_route_commit_never_replays_requests(self):
         asyncio.run(self.scenario(fail=True))
+
+    def test_survivor_death_during_route_commit_never_replays_requests(self):
+        asyncio.run(self.scenario(lost_survivor=True))
+
+    def test_fault_in_next_epoch_before_commit_never_replays_requests(self):
+        asyncio.run(self.scenario(next_epoch_fault=True))
 
 
 if __name__ == "__main__":

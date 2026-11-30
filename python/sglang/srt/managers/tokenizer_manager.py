@@ -758,8 +758,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.fault_tolerance.validate_routed_rank(obj.routed_dp_rank)
 
         if (
-            self.fault_tolerance is not None
-            and self.fault_tolerance.should_reject_admission()
+            (
+                self.fault_tolerance is not None
+                and self.fault_tolerance.should_reject_admission()
+            )
+            or (recovery is not None and recovery.frozen)
         ):
             raise fastapi.HTTPException(
                 status_code=503,
@@ -3288,7 +3291,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recovery.finish(rid)
                     if execution_id:
                         self._dispatch_to_scheduler(AbortReq(rid=execution_id))
-            self.rid_to_state.pop(rid, None)
+                self.rid_to_state.pop(rid, None)
 
     def _should_dispatch_to_encoder(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
