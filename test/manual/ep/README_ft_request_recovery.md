@@ -9,11 +9,11 @@
 
 在对应 SGLang 环境中、Linux 服务器的仓库根目录执行。需要四张空闲卡、已安装对应后端、已有模型目录，以及 Bash、curl、jq、flock、ss。使用已有 CANN/自定义算子环境；脚本不会安装软件或下载权重。
 
+内部环境先通过已有方式拷贝本分支代码，以下命令不访问外网。如果只想手动启动服务，直接复制[完整 NPU/GPU 启动命令](README_ft_request_recovery_launch.md)；本节脚本会自行启动服务并注入故障。
+
 NPU：MC2，沿用已确认的 DeepSeek-V2-Lite-Chat 路径和 31000 端口。
 
 ```bash
-git fetch https://github.com/whisky286/sglang.git npu-0908-request-continuity &&
-git switch --detach FETCH_HEAD &&
 MODEL_PATH="${MODEL_PATH:-/mnt/share/weights/DeepSeek-V2-Lite-Chat}" \
 bash test/manual/ep/run_ft_request_recovery.sh --device npu --case all --port 31000
 ```
@@ -21,13 +21,11 @@ bash test/manual/ep/run_ft_request_recovery.sh --device npu --case all --port 31
 GPU：需要已安装并可用的 Mooncake EP 后端；`MODEL_PATH` 沿用现有值，未设置时使用同一个默认路径。网卡通过已有 `MOONCAKE_IB_DEVICE` 指定，未设置时由后端自动探测。
 
 ```bash
-git fetch https://github.com/whisky286/sglang.git npu-0908-request-continuity &&
-git switch --detach FETCH_HEAD &&
 MODEL_PATH="${MODEL_PATH:-/mnt/share/weights/DeepSeek-V2-Lite-Chat}" \
 bash test/manual/ep/run_ft_request_recovery.sh --device cuda --case all --port 31000
 ```
 
-Git 遇到本地修改冲突会停止；端口已占用时脚本也会停止。每次自动创建独立结果目录，不覆盖旧实验。
+端口已占用时脚本会停止。每次自动创建独立结果目录，不覆盖旧实验。
 
 ## 脚本做什么
 
