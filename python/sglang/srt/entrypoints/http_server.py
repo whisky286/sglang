@@ -190,6 +190,7 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
 WAIT_WEIGHTS_READY_TIMEOUT = int(os.getenv("SGLANG_WAIT_WEIGHTS_READY_TIMEOUT", 120))
 FT_ADMISSION_BYPASS_PATHS = {
+    "/abort_request",
     "/fault_tolerance/status",
     "/fault_tolerance/apply",
     "/health",

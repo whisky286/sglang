@@ -788,6 +788,48 @@ class TestTokenizerRecovery(CustomTestCase):
         ):
             asyncio.run(self.run_scenario(cancel=True, initially_paused=True))
 
+    def test_abort_bypasses_admission_gate_while_new_requests_stay_blocked(self):
+        path = "python/sglang/srt/entrypoints/http_server.py"
+        tree = ast.parse((ROOT / path).read_text())
+        assignment = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "FT_ADMISSION_BYPASS_PATHS"
+                for target in node.targets
+            )
+        )
+        ns = {
+            "FT_ADMISSION_BYPASS_PATHS": ast.literal_eval(assignment.value),
+            "_global_state": SimpleNamespace(
+                tokenizer_manager=SimpleNamespace(
+                    fault_tolerance=SimpleNamespace(
+                        should_reject_admission=lambda: True
+                    )
+                )
+            ),
+            "ORJSONResponse": lambda content, status_code: (content, status_code),
+            "ft_failure": lambda reason: {"error": reason},
+        }
+        extract(path, {"fault_tolerance_admission_gate"}, ns)
+
+        async def run(path):
+            request = SimpleNamespace(url=SimpleNamespace(path=path))
+            next_response = object()
+
+            async def call_next(_):
+                return next_response
+
+            response = await ns["fault_tolerance_admission_gate"](request, call_next)
+            return response, next_response
+
+        abort_response, abort_next = asyncio.run(run("/abort_request"))
+        self.assertIs(abort_response, abort_next)
+        generate_response, _ = asyncio.run(run("/generate"))
+        self.assertEqual(generate_response[1], 503)
+
     def test_background_cleanup_created_before_dispatch_matches_request_identity(self):
         class Tasks:
             def add_task(self, fn):
