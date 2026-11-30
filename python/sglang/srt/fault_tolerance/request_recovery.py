@@ -445,7 +445,10 @@ class RequestRecoveryCoordinator:
         self.manager._handle_abort_req(
             AbortReq(rid=public_id, finished_reason=finish_reason)
         )
-        if record.execution_id:
+        if record.execution_id and record.paused_at is None:
+            # A frozen execution was already retired and will be discarded by
+            # the FT commit. Broadcasting its abort can block DPC on a dead rank
+            # before the targeted recovery command reaches the survivors.
             self.manager._dispatch_to_scheduler(AbortReq(rid=record.execution_id))
         return True
 

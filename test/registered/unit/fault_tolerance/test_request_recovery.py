@@ -529,7 +529,7 @@ class TestTokenizerRecovery(CustomTestCase):
         current = SimpleNamespace(obj=SimpleNamespace(rid="public", is_single=True))
         recovery = SimpleNamespace(
             journal=SimpleNamespace(
-                records={"public": SimpleNamespace(execution_id="new")}
+                records={"public": SimpleNamespace(execution_id="new", paused_at=None)}
             ),
             finish=Mock(),
         )
@@ -546,6 +546,51 @@ class TestTokenizerRecovery(CustomTestCase):
         self.assertNotIn("public", manager.rid_to_state)
         recovery.finish.assert_called_once_with("public")
         self.assertEqual(manager._dispatch_to_scheduler.call_args.args[0].rid, "new")
+
+    def test_generator_cleanup_during_pause_does_not_broadcast_retired_execution(self):
+        obj = SimpleNamespace(rid="public", is_single=True)
+        recovery = SimpleNamespace(
+            journal=SimpleNamespace(
+                records={"public": SimpleNamespace(execution_id="retired", paused_at=1)}
+            ),
+            finish=Mock(),
+        )
+        manager = SimpleNamespace(
+            rid_to_state={"public": SimpleNamespace(obj=obj)},
+            request_recovery=recovery,
+            _dispatch_to_scheduler=Mock(),
+        )
+        self.ns["_discard_pending_req_states"](manager, obj)
+        recovery.finish.assert_called_once_with("public")
+        self.assertEqual(manager.rid_to_state, {})
+        manager._dispatch_to_scheduler.assert_not_called()
+
+    def test_running_request_abort_still_reaches_scheduler(self):
+        manager = SimpleNamespace(
+            server_args=SimpleNamespace(
+                ft_request_recovery_max_requests=128,
+                ft_request_recovery_max_tokens=262144,
+                ft_request_recovery_max_retries=2,
+                ft_request_recovery_timeout=600,
+                ft_request_timeout=1800,
+            ),
+            _handle_abort_req=Mock(),
+            _dispatch_to_scheduler=Mock(),
+        )
+        recovery = RequestRecoveryCoordinator(manager, retire=Mock())
+        wire = recovery.journal.start(payload(), epoch=0, weight_key=("m", "v1"))
+        with patch.dict(
+            "sys.modules",
+            {"sglang.srt.managers.io_struct": SimpleNamespace(AbortReq=Output)},
+        ):
+            self.assertTrue(
+                recovery.abort("public", "Request cancelled", status_code=None)
+            )
+            self.assertFalse(recovery.abort("public", "Duplicate cancellation"))
+        manager._dispatch_to_scheduler.assert_called_once()
+        self.assertEqual(manager._dispatch_to_scheduler.call_args.args[0].rid, wire.rid)
+        manager._handle_abort_req.assert_called_once()
+        self.assertEqual(recovery.journal.reserved_tokens, 0)
 
     def test_abort_notification_freezes_dispatch_before_rank_status_arrives(self):
         async def scenario():
@@ -623,7 +668,12 @@ class TestTokenizerRecovery(CustomTestCase):
         cls.ns = ns
 
     async def run_scenario(
-        self, cancel=False, initially_paused=False, stream=True, before_first=False
+        self,
+        cancel=False,
+        initially_paused=False,
+        stream=True,
+        before_first=False,
+        abort_all=False,
     ):
         manager = SimpleNamespace(
             model_path="m",
@@ -697,11 +747,15 @@ class TestTokenizerRecovery(CustomTestCase):
             self.assertIs(manager.rid_to_state["public"], state)
             self.assertEqual(state.output_ids, [] if before_first else [65])
         if cancel:
-            self.ns["abort_request"](manager, "public")
+            count = manager._dispatch_to_scheduler.call_count
+            self.ns["abort_request"](
+                manager, "" if abort_all else "public", abort_all=abort_all
+            )
             self.assertTrue(state.finished)
             self.assertTrue(state.event.is_set())
             self.assertEqual(recovery.journal.reserved_tokens, 0)
-            count = manager._dispatch_to_scheduler.call_count
+            # No broadcast may reach DPC's still-connected dead-rank socket.
+            self.assertEqual(manager._dispatch_to_scheduler.call_count, count)
             paused[0] = False
             await recovery.resume()
             self.assertEqual(manager._dispatch_to_scheduler.call_count, count)
@@ -766,6 +820,13 @@ class TestTokenizerRecovery(CustomTestCase):
             {"sglang.srt.managers.io_struct": SimpleNamespace(AbortReq=Output)},
         ):
             asyncio.run(self.run_scenario(cancel=True))
+
+    def test_abort_all_while_paused_does_not_broadcast_to_dead_scheduler(self):
+        with patch.dict(
+            "sys.modules",
+            {"sglang.srt.managers.io_struct": SimpleNamespace(AbortReq=Output)},
+        ):
+            asyncio.run(self.run_scenario(cancel=True, abort_all=True))
 
     def test_original_nonstream_wait_returns_one_final_result(self):
         with patch.dict(
@@ -984,6 +1045,46 @@ class TestSchedulerReplayHooks(CustomTestCase):
 
 
 class TestRecoveryControl(CustomTestCase):
+    def test_command_timeout_reports_missing_ranks_and_cleans_pending_state(self):
+        async def scenario():
+            ns = {
+                "asyncio": asyncio,
+                "dataclasses": dataclasses,
+                "logger": logging.getLogger(__name__),
+                "uuid": SimpleNamespace(
+                    uuid4=lambda: SimpleNamespace(hex="ft-command")
+                ),
+                "FaultToleranceState": FaultToleranceState,
+                "FaultToleranceCommandReqInput": Output,
+            }
+            extract(
+                "python/sglang/srt/fault_tolerance/manager.py",
+                {"FaultToleranceManager", "PendingFTCommand"},
+                ns,
+            )
+            manager = ns["FaultToleranceManager"](
+                server_args=SimpleNamespace(
+                    dp_size=4, tp_size=4, fault_tolerance_on_error_strategy="pause"
+                ),
+                send_to_scheduler=AsyncMock(),
+                send_to_dpc=AsyncMock(),
+            )
+            manager.bind_event_loop(asyncio.get_running_loop())
+
+            async def ack_one(request):
+                manager.handle_command_output(
+                    Output(request_id=request.request_id, rank=0, success=True)
+                )
+
+            manager.send_to_scheduler.side_effect = ack_one
+            with self.assertRaisesRegex(TimeoutError, r"acked=\[0\].*missing=\[2, 3\]"):
+                await manager._send_command_collect(
+                    command="scale_down", target_ranks=[0, 2, 3], timeout_sec=0.01
+                )
+            self.assertFalse(manager._pending_commands)
+
+        asyncio.run(scenario())
+
     def test_control_requests_reach_all_local_broadcast_leaders(self):
         path = "python/sglang/srt/managers/data_parallel_controller.py"
         tree = ast.parse((ROOT / path).read_text())

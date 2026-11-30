@@ -1880,7 +1880,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recovery.abort(public_id, "Request cancelled", status_code=None)
                     or handled
                 )
-            if handled and not abort_all:
+            if (handled and not abort_all) or (abort_all and recovery.frozen):
+                # Frozen requests are retired at FT commit; do not broadcast an
+                # abort_all through sockets that still include the dead rank.
                 return
         req = AbortReq(rid=rid, abort_all=abort_all)
         self._dispatch_to_scheduler(req)
@@ -3290,7 +3292,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ):
                 recovery = getattr(self, "request_recovery", None)
                 if recovery is not None and rid in recovery.journal.records:
-                    execution_id = recovery.journal.records[rid].execution_id
+                    record = recovery.journal.records[rid]
+                    execution_id = (
+                        record.execution_id if record.paused_at is None else None
+                    )
                     recovery.finish(rid)
                     if execution_id:
                         self._dispatch_to_scheduler(AbortReq(rid=execution_id))

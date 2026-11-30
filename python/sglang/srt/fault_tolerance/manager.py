@@ -439,8 +439,21 @@ class FaultToleranceManager:
             request_epoch=self.state.membership_epoch + 1,
         )
         await self.send_to_scheduler(req)
+        logger.info(
+            "FT command queued: command=%s request_id=%s targets=%s",
+            command,
+            request_id,
+            sorted(targets),
+        )
         try:
             await asyncio.wait_for(pending.future, timeout=timeout_sec)
+        except asyncio.TimeoutError as exc:
+            missing = targets - pending.acked - pending.failed.keys()
+            raise TimeoutError(
+                f"FT command {command} ACK timeout after {timeout_sec}s: "
+                f"targets={sorted(targets)} acked={sorted(pending.acked)} "
+                f"failed={pending.failed} missing={sorted(missing)}"
+            ) from exc
         finally:
             self._pending_commands.pop(request_id, None)
         if pending.failed:

@@ -2,7 +2,7 @@
 
 代码分支：`npu-0908-request-continuity`，基于 `npu-ft-0908`。
 代码、模型和依赖通过已有内部方式提前同步；下面的启动命令不下载文件、不访问 GitHub。
-本机仅核对了参数和 Shell 语法，NPU/GPU 实机尚未验收。
+内部 NPU 已回传非流式、流式、首 token 前故障与连续 4→3→2 通过；暂停取消的后续缩容仍待本轮修复复测，GPU 尚未验收。详见[验收进展与取消复测命令](README_ft_request_recovery.md)。
 
 在已配置好的 SGLang 环境、Linux 服务器的**仓库根目录**执行，需要四张空闲卡。保留已有 CANN、自定义算子和通信环境。两套启动命令按设备选择一套，前台运行。
 
@@ -28,7 +28,7 @@ python -m sglang.launch_server \
   --model-path "$MODEL_PATH" \
   --device npu --attention-backend ascend --dtype bfloat16 \
   --tp-size 4 --dp-size 4 --ep-size 4 --attn-cp-size 1 \
-  --enable-dp-attention --enable-dp-lm-head \
+  --enable-dp-attention --enable-dp-lm-head --enable-dp-attention-local-control-broadcast \
   --moe-dense-tp-size 1 --moe-dp-size 1 \
   --moe-a2a-backend deepep --deepep-mode low_latency \
   --enable-eplb --eplb-algorithm elasticity_aware \
