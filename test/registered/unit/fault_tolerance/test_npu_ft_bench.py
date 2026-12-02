@@ -96,7 +96,7 @@ FAULT_AFTER_TOKENS=1
     def test_parallel_driver_collects_real_phase_and_request_files(self):
         code = self.driver_functions() + r"""
 new_case() { CASE_DIR="$FIXTURE/case"; mkdir -p "$CASE_DIR"; }
-server_start() { SERVER_DIR="$CASE_DIR/server"; mkdir -p "$SERVER_DIR"; }
+server_start() { SERVER_DIR="$CASE_DIR/server"; mkdir -p "$SERVER_DIR"; touch "$SERVER_DIR/server.log"; }
 ft_generation() { :; }; ft_inject_fault() { :; }; ft_apply() { :; }
 ft_wait_status() { :; }; ft_finish_fault_stream() { :; }; ft_track_job() { :; }
 ft_request() {

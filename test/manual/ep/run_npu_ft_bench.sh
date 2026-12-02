@@ -10,6 +10,7 @@ usage() {
   cat <<'EOF'
 Usage: bash test/manual/ep/run_npu_ft_bench.sh MODE [options]
 Modes:
+  reliability 同服务重复恢复和准备失败验收（--case all）
   parallel  持续负载下补卡，记录准备重叠、请求终态和切换时间
   cycle     One fault -> wait for dead/unhealthy -> shrink -> rejoin check
   recovery  Paired whole-server restart / fault-scale-down comparison
@@ -17,6 +18,8 @@ Modes:
   drain     Paired long stream without / with rejoin; separate drain timeout
   all       Run recovery, capacity, parallel in that order
 Options:
+  --case NAME       reliability: all/normal/repeat/joiner-exit/timeout/cancel/survivor-fault
+  --repeat-cycles N  repeat场景同一服务恢复次数，默认3
   --rounds N        independent repetitions (default 1; use 5 for formal runs)
   --output DIR      new output directory (must not exist)
   --rates CSV       capacity rate grid (default 0.1,0.2,0.4,0.8,1.6,3.2)
@@ -28,8 +31,10 @@ Environment:
   FT_SERVING_SOURCE  可选，实际加载的仓库目录；用于同负载串行基线对比
   FT_EXPECT_PARALLEL 默认1，旧串行基线设0以保留不重叠结果
   FT_PORT           default 31000 (must be unused; existing servers untouched)
-  FT_LOAD_RATE      请求率：parallel默认0.05，其余模式默认0.2
+  FT_LOAD_RATE      请求率：parallel/reliability默认0.05，其余模式默认0.2
   FT_PROBE_TIMEOUT  parallel短探针超时秒数，默认30
+  FT_TRACE_REQUESTS  请求排队日志，默认1；公平性能对比时设0
+  FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 FT_RELIABILITY_TOKENS=512
   SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
                     未设置时按每卡并发×256分配；显式设置不足则启动前报错
   FT_FAULT_TOKENS   trigger on this many output tokens (default 1)
@@ -45,13 +50,15 @@ EOF
 }
 
 MODE=${1:-help}; [ "$#" -eq 0 ] || shift
+RELIABILITY_CASE=all; REPEAT_CYCLES=3
 ROUNDS=1; OUTPUT=; RATES=0.1,0.2,0.4,0.8,1.6,3.2
 WINDOW=600; STEP=120; MIN_SAMPLES=200
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --rounds|--output|--rates|--window|--step|--min-samples)
+    --case|--repeat-cycles|--rounds|--output|--rates|--window|--step|--min-samples)
       [ "$#" -ge 2 ] || { usage; exit 2; }
       case "$1" in
+        --case) RELIABILITY_CASE=$2 ;; --repeat-cycles) REPEAT_CYCLES=$2 ;;
         --rounds) ROUNDS=$2 ;; --output) OUTPUT=$2 ;; --rates) RATES=$2 ;;
         --window) WINDOW=$2 ;; --step) STEP=$2 ;; --min-samples) MIN_SAMPLES=$2 ;;
       esac; shift 2 ;;
@@ -59,23 +66,29 @@ while [ "$#" -gt 0 ]; do
     *) ft_fail "unknown option: $1"; exit 2 ;;
   esac
 done
-case "$MODE" in help|-h|--help) usage; exit 0 ;; parallel|cycle|recovery|capacity|drain|all) ;; *) usage; exit 2 ;; esac
+case "$MODE" in help|-h|--help) usage; exit 0 ;; reliability|parallel|cycle|recovery|capacity|drain|all) ;; *) usage; exit 2 ;; esac
 
+case "$RELIABILITY_CASE" in all|normal|repeat|joiner-exit|timeout|cancel|survivor-fault) ;; *) usage; exit 2 ;; esac
 SERVING_SOURCE=${FT_SERVING_SOURCE:-$REPO_DIR}
 MODEL_PATH=${MODEL_PATH:-/mnt/share/weights/DeepSeek-V2-Lite-Chat}
 FT_PORT=${FT_PORT:-31000}; BASE_URL="http://127.0.0.1:$FT_PORT"
 FAULT_RANK=1; FAULT_AFTER_TOKENS=${FT_FAULT_TOKENS:-1}; DRAIN_AFTER_TOKENS=${FT_DRAIN_TOKENS:-256}
 REQUEST_TIMEOUT=${FT_REQUEST_TIMEOUT:-120}; STATUS_TIMEOUT=${FT_STATUS_TIMEOUT:-120}
 CONTROL_TIMEOUT=${FT_CONTROL_TIMEOUT:-600}
-DEFAULT_LOAD_RATE=0.2; [ "$MODE" != parallel ] || DEFAULT_LOAD_RATE=0.05
+DEFAULT_LOAD_RATE=0.2
+case "$MODE" in parallel|reliability) DEFAULT_LOAD_RATE=0.05 ;; esac
 LOAD_RATE=${FT_LOAD_RATE:-$DEFAULT_LOAD_RATE}
 PROBE_TIMEOUT=${FT_PROBE_TIMEOUT:-30}
+RELIABILITY_TOKENS=${FT_RELIABILITY_TOKENS:-512}
+PREPARE_TIMEOUT=${FT_PREPARE_TIMEOUT:-20}
+CLEANUP_TIMEOUT=${FT_CLEANUP_TIMEOUT:-630}
+export SGLANG_NPU_FT_TRACE_REQUESTS=${FT_TRACE_REQUESTS:-1}
 MAX_SEND_LAG=${FT_MAX_SEND_LAG:-0.25}; MAX_CLIENTS=${FT_MAX_CLIENTS:-256}
 MAX_RUNNING=${FT_MAX_RUNNING_REQUESTS:-8}; MAX_TOTAL=${FT_MAX_TOTAL_TOKENS:-4096}
 TTFT_LIMIT=${FT_TTFT_LIMIT:-}; TPOT_LIMIT=${FT_TPOT_LIMIT:-}
-SERVER_PID=; SERVER_TICKS=; SERVER_DIR=; CASE_DIR=; LOAD_JOB=; TRIGGER_JOB=; PROBE_JOB=; LOG_JOB=
+RECOVER_JOB=; SERVER_PID=; SERVER_TICKS=; SERVER_DIR=; CASE_DIR=; LOAD_JOB=; TRIGGER_JOB=; PROBE_JOB=; LOG_JOB=
 for value in "$ROUNDS" "$WINDOW" "$STEP" "$MIN_SAMPLES" "$REQUEST_TIMEOUT" "$STATUS_TIMEOUT" \
-  "$CONTROL_TIMEOUT" "$FAULT_AFTER_TOKENS" "$DRAIN_AFTER_TOKENS" "$MAX_CLIENTS" "$MAX_RUNNING" "$MAX_TOTAL" "$FT_PORT" "$PROBE_TIMEOUT"; do
+  "$CONTROL_TIMEOUT" "$FAULT_AFTER_TOKENS" "$DRAIN_AFTER_TOKENS" "$MAX_CLIENTS" "$MAX_RUNNING" "$MAX_TOTAL" "$FT_PORT" "$PROBE_TIMEOUT" "$REPEAT_CYCLES" "$RELIABILITY_TOKENS" "$PREPARE_TIMEOUT" "$CLEANUP_TIMEOUT"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || { ft_fail "expected positive integer: $value"; exit 2; }
 done
 [ "$FAULT_AFTER_TOKENS" -lt 1536 ] && [ "$DRAIN_AFTER_TOKENS" -lt 1536 ] && [ "$STEP" -le 600 ] || exit 2
@@ -113,6 +126,8 @@ printenv | LC_ALL=C sort | awk '/^(ASCEND|CANN|HCCL|ACL_|LD_LIBRARY_PATH=|PYTHON
   tolower($0) !~ /^[^=]*(secret|password|credential|api_key|auth_token|access_token|private_key)[^=]*=/' > "$OUTPUT/runtime-env.txt"
 jq -n --arg mode "$MODE" --arg model "$MODEL_PATH" --arg base_url "$BASE_URL" \
   --argjson rounds "$ROUNDS" --arg rates "$RATES" --argjson window "$WINDOW" \
+  --arg scenario "$RELIABILITY_CASE" --argjson cycles "$REPEAT_CYCLES" --argjson long_tokens "$RELIABILITY_TOKENS" \
+  --argjson prepare_timeout "$PREPARE_TIMEOUT" --argjson cleanup_timeout "$CLEANUP_TIMEOUT" --arg trace "$SGLANG_NPU_FT_TRACE_REQUESTS" \
   --argjson step "$STEP" --argjson samples "$MIN_SAMPLES" --arg rate "$LOAD_RATE" \
   --argjson fault_tokens "$FAULT_AFTER_TOKENS" --argjson drain_tokens "$DRAIN_AFTER_TOKENS" \
   --argjson max_running "$MAX_RUNNING" --argjson max_total "$MAX_TOTAL" \
@@ -121,6 +136,8 @@ jq -n --arg mode "$MODE" --arg model "$MODEL_PATH" --arg base_url "$BASE_URL" \
   --argjson control_timeout "$CONTROL_TIMEOUT" --argjson max_lag "$MAX_SEND_LAG" --argjson clients "$MAX_CLIENTS" \
   '{mode:$mode,model:$model,base_url:$base_url,rounds:$rounds,rates:($rates|split(",")|map(tonumber)),
     window:$window,step:$step,min_samples:$samples,load_rate:($rate|tonumber),
+    reliability:{case:$scenario,repeat_cycles:$cycles,long_tokens:$long_tokens,
+      prepare_timeout:$prepare_timeout,cleanup_timeout:$cleanup_timeout},request_trace_enabled:($trace=="1"),
     fault_after_tokens:$fault_tokens,drain_after_tokens:$drain_tokens,
     max_running_requests:$max_running,max_total_tokens:$max_total,
     probe_timeout_seconds:$probe_timeout,dispatch_cap_per_rank:$dispatch_cap,
@@ -147,10 +164,10 @@ ft_stop_job() {
 }
 stop_clients() {
   local job
-  for job in "$LOAD_JOB" "$TRIGGER_JOB" "$PROBE_JOB" "$LOG_JOB"; do
+  for job in "$LOAD_JOB" "$TRIGGER_JOB" "$PROBE_JOB" "$LOG_JOB" "${RECOVER_JOB:-}"; do
     [ -z "$job" ] || ft_stop_job "$job"
   done
-  LOAD_JOB=; TRIGGER_JOB=; PROBE_JOB=; LOG_JOB=
+  LOAD_JOB=; TRIGGER_JOB=; PROBE_JOB=; LOG_JOB=; RECOVER_JOB=
 }
 on_exit() {
   local rc=$?
@@ -163,6 +180,9 @@ on_exit() {
       curl --noproxy '*' --connect-timeout 2 --max-time 5 -sS "$BASE_URL/fault_tolerance/status" \
         > "$CASE_DIR/status-at-failure.json" 2> "$CASE_DIR/status-at-failure.stderr" || true
       [ -z "$SERVER_DIR" ] || tail -n 200 "$SERVER_DIR/server.log" > "$CASE_DIR/server-tail-at-failure.log" || true
+      if [ -n "$SERVER_DIR" ] && [ -f "$SERVER_DIR/server.log" ]; then
+        ft_collect_request_timings "$SERVER_DIR/server.log" "$CASE_DIR/request-timings.json" || true
+      fi
     fi
     printf 'FAILED: artifacts retained at %s\nServer retained: PID=%s log=%s/server.log\n' \
       "$OUTPUT" "$SERVER_PID" "$SERVER_DIR" >&2
@@ -507,11 +527,15 @@ parallel_capacity() {
     jq -e '.overlap_pass and .long_spans_switch' "$CASE_DIR/summary.json" >/dev/null || \
       { ft_fail "重叠或跨切换请求证据不足，保留全部原始结果"; return 1; }
   fi
+  ft_collect_request_timings "$SERVER_DIR/server.log" "$CASE_DIR/request-timings.json"
   server_stop
 }
 
+# shellcheck source=npu_ft_reliability.sh
+source "$SCRIPT_DIR/npu_ft_reliability.sh"
+
 for round in $(seq 1 "$ROUNDS"); do
-  case "$MODE" in parallel) parallel_capacity "$round" ;; cycle) cycle "$round" ;; esac
+  case "$MODE" in reliability) reliability_suite "$round" ;; parallel) parallel_capacity "$round" ;; cycle) cycle "$round" ;; esac
   if [ "$MODE" = recovery ] || [ "$MODE" = all ]; then
     if [ "$((round % 2))" -eq 1 ]; then arms=(restart shrink); else arms=(shrink restart); fi
     for arm in "${arms[@]}"; do recovery_arm "$round" "$arm"; done
@@ -543,4 +567,5 @@ if [ -f "${summary_files[0]}" ]; then
       failed_rounds_note:"Any failed run stops immediately and retains failure.json; it is not silently retried."}' \
       "$OUTPUT/cases.jsonl" > "$OUTPUT/summary.json"
 fi
+if [ "$MODE" = reliability ]; then rl_finalize; fi
 printf 'Completed. Raw streams, events, PID identities and summaries: %s\n' "$OUTPUT"

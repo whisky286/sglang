@@ -268,3 +268,7 @@ git fetch https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
 git switch parallel-capacity-recovery &&
 git merge --ff-only FETCH_HEAD
 ```
+
+## 9. 同一服务多轮与准备失败验收
+
+新增 `reliability` 模式、按恢复轮次取消和候选资源只读检查，完整命令见 [可靠性验收](README_npu_ft_reliability.md)。它覆盖 normal、同服务 repeat、新成员退出、准备超时、显式取消、存活成员再次故障，并记录请求排队时间。上述新增路径只完成本机检查，尚未执行 NPU 验收；原 `7994851d48` 单轮 NPU PASS 不代表这些场景已通过。

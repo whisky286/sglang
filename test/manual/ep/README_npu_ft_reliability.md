@@ -1,0 +1,107 @@
+# 并行容量恢复：一键可靠性验收
+
+这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。旧的一键 `parallel` 模式已有 NPU 单轮 PASS；**本轮新增场景、显式取消和资源检查只通过本机检查，尚未执行 NPU 验收**。
+
+运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
+
+## 一次运行六个场景
+
+在已更新 `parallel-capacity-recovery` 分支的 NPU 仓库根目录、原 sglang-ft/CANN 环境执行。端口 31000 和可见设备 0–3 必须可用；脚本发现端口已有服务会报错，不会停止其他服务。
+
+```bash
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case all --repeat-cycles 3 --rounds 1 \
+  --output "artifacts/npu_ft/reliability-$(date +%Y%m%d-%H%M%S)"
+```
+
+| 场景 | 自动执行 | 必须取得的结果 |
+|---|---|---|
+| normal | 既有长流和正常负载运行时补回 rank 1 | 原 `parallel` 严格判据通过：准备期间输出、新请求完成、长流跨切换、四卡生成 |
+| repeat | **只启动一次服务**，连续做三轮 4→3→4 | 每轮只有故障 rank 换 PID；容量恢复中的长流正常完成；记录每轮通信资源及显存 |
+| joiner-exit | 候选组建好、新成员仍在准备时，杀掉本轮新 rank 1 | 原 recover 返回503；健康三卡继续输出并接新请求；候选清理完成后，同一服务再次补卡成功 |
+| timeout | 将该次 recover 的准备期限设为20秒 | 返回408；不切换活动组；已有请求继续；清理后再次补卡成功 |
+| cancel | 准备阶段调用绑定当前轮次的 `cancel_recover` | 取消请求返回200，原 recover 返回409；三卡继续服务；清理后再补卡成功 |
+| survivor-fault | 准备期间再杀存活 rank 2 | 旧准备返回503并失效；按原有缩容流程进入健康两卡，rank 0/3 可继续接新请求，不能提交旧候选四卡版本 |
+
+不同场景分别启动服务；只有 `repeat` 内的各轮共用同一服务。`--rounds` 仍表示独立重复整组验收，不等于同一服务重复。正常场景使用1536-token长流，其余场景默认512 token，输入仍固定256 token；512 token足以覆盖已知环境约30秒的准备过程，若长流提前结束会判为证据不足。
+
+脚本只针对自己启动的服务树查找进程，发送信号前重新核对 PID 和启动时间。新成员必须不同于原故障进程，状态也必须仍为同一准备轮次。已经进入切换则停止注入，不能把这个结果算成准备失败验收通过。检查与信号之间仍有竞态；若最终结果显示已切换，测试会失败并保留现场，不宣布回滚成功。
+
+`survivor-fault` 中第二次真实故障可能中断已有请求，这是当前分支的既有故障策略；该场景不承诺在途故障请求续推。它验收旧准备失效和两卡恢复服务，不额外验证两个 rank 同时补回。
+
+## 先单独检查同一服务多轮
+
+```bash
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 FT_REQUEST_TIMEOUT=900 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case repeat --repeat-cycles 3 --rounds 1 \
+  --output "artifacts/npu_ft/reliability-repeat-$(date +%Y%m%d-%H%M%S)"
+```
+
+每轮保存 `recovered-inspect.json` 和 `recovered-npu-smi.txt`。父目录 `summary.json` 包含每个 rank 首轮到末轮的已分配显存、保留显存、退休通信对象增量。无法读取的显存数值记为 null，不补成0。
+
+当前实现为避免销毁仍可能被引用的旧通信对象，会保留已替换对象。脚本记录增长趋势，**没有把多轮通过解释为“没有资源增长”**，也没有未经实测制定泄漏阈值。需要结合每轮请求是否已结束、显存和退休对象增量，判断后续是否要增加安全释放步骤。
+
+## 取消与超时的区别
+
+关闭 curl 或杀掉客户端进程，只能证明客户端停止等待，不能证明服务器停止准备。新增控制操作明确取消指定恢复轮次：
+
+```bash
+EPOCH=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 -sS \
+  http://127.0.0.1:31000/fault_tolerance/status | jq -er '.recovery | select(.phase=="prepare") | .epoch') &&
+jq -nc --argjson epoch "$EPOCH" \
+  '{instruction:"cancel_recover",params:{membership_epoch:$epoch,timeout:5}}' |
+  curl --noproxy '*' --connect-timeout 2 --max-time 10 -sS \
+    http://127.0.0.1:31000/fault_tolerance/apply \
+    -H 'Content-Type: application/json' --data-binary @- | jq .
+```
+
+200 表示取消已请求；需等待原 recover 返回409，并确认候选资源清理完成。旧轮次或已进入切换阶段时会返回409，不会取消新轮次或回滚已开始的切换。
+
+超时场景使用 API 准备期限，**不降低服务启动超时或故障检测超时**。已知环境准备约30秒，默认20秒可命中准备阶段；其他环境若20秒内已经准备完成，脚本会报错，不算超时用例通过，可用 `FT_PREPARE_TIMEOUT` 调整。
+
+候选 C++ 建组调用无法由 Python 强制中断。若超时早于候选建组完成，清理可能等待服务配置的600秒通信超时；这段时间三卡应继续服务。`FT_CLEANUP_TIMEOUT=630` 用来观察清理完成，不能通过延长客户端超时把清理未完成写成通过。退出和取消场景会先等候选组构造结束，再注入，避免专门制造这类长等待。
+
+## 只读状态与候选清理
+
+基本状态接口新增尝试轮次、已提交成员版本、当前准备/切换阶段和接入状态。进一步检查所有存活 Scheduler：
+
+```bash
+curl --noproxy '*' --connect-timeout 2 --max-time 10 -sS \
+  http://127.0.0.1:31000/fault_tolerance/apply \
+  -H 'Content-Type: application/json' \
+  -d '{"instruction":"inspect_recovery","params":{"timeout":5}}' | jq .
+```
+
+检查只读取主机状态和分配器统计，不同步设备、不等待候选构造、不安装通信组。候选状态包括 preparing、ready、cleanup_pending、cleaned、cleanup_failed、none。只读检查失败返回503，不停止服务。`cleaned`/`none`、候选组数量0且 Scheduler 没有暂停，才允许验收脚本发起下一次补卡；清理错误会停止验收并保存现场。
+
+## 定位探针在哪一步超时
+
+驱动默认设置 `FT_TRACE_REQUESTS=1`，仅对启用 NPU 恢复的 Scheduler 记录请求编号和主机时间，不记录提示词。每个请求的 `payload.json` 和 `result.json` 都有同一 rid，服务日志追加以下事件：
+
+- queued：请求进入等待队列。
+- scheduled：请求第一次被选中执行。
+- first_output：模型结果处理后第一次有输出 token，不等同于客户端已经收到。
+- aborted_waiting：请求尚未执行就被取消并移出队列。
+
+每个用例的 `request-timings.json` 按 rid 汇总实际 rank、排队时间及执行到首个输出的时间。`cancelled_in_queue` 支持“排队超过客户端期限”的判断；`scheduled_without_output` 则需要继续检查模型执行。服务已经记录输出而客户端仍超时，才考虑传输或采集链路。
+
+这些服务端时间全部来自同一个主机单调时钟，只相互作差。客户端 `/proc/uptime` 的首 token 时间独立记录，不混用两个时间源做减法。检查失败时也尽量生成该文件，完整 server.log 和原始 SSE 仍是最终证据。
+
+日志会增加主机开销。正式串行/并行性能对比时，两边都使用 `FT_TRACE_REQUESTS=0`，相同模型、设备、输入、请求率和预算；本轮不把可靠性用例当作性能对比。
+
+## 结果与失败现场
+
+成功后脚本停止自己启动的服务，根目录生成 `summary.json`；失败会立即停止后续场景、保留服务和全部现场，不自动重发结果未知的 POST。退出脚本会结束自身客户端；它不等同于调用取消接口。
+
+回传整个结果目录，至少包含控制台、提交与差异、manifest、各用例 summary、原始控制响应、PID快照、inspect文件、显存快照、原始SSE和server.log。尚未运行的用例不能标为通过。现有失败和成功证据仍保留在旧目录中。

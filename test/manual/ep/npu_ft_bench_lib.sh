@@ -107,8 +107,8 @@ ft_request() {
   local dir=$1 tokens=$2 rank=$3 planned=$4 limit=$5
   local sent ended codes http curl_rc collector_rc
   mkdir -p "$dir"
-  jq --argjson tokens "$tokens" --argjson rank "$rank" \
-    '{input_ids:.,stream:true,sampling_params:{temperature:0,max_new_tokens:$tokens,ignore_eos:true}} |
+  jq --argjson tokens "$tokens" --argjson rank "$rank" --arg rid "ftbench:$dir" \
+    '{rid:$rid,input_ids:.,stream:true,sampling_params:{temperature:0,max_new_tokens:$tokens,ignore_eos:true}} |
      if $rank >= 0 then .routed_dp_rank=$rank else . end' "$INPUT_IDS" > "$dir/payload.json"
   sent=$(ft_now)
   set +e
@@ -139,12 +139,12 @@ ft_request() {
   jq -Rn '[inputs | split("\t") |
     {at:(.[0]|tonumber),count:(.[1]|tonumber),finish:.[2],prompt:(.[3]|tonumber),error:(.[4]=="true")}]' \
     "$dir/tokens.tsv" > "$dir/token-events.json"
-  jq -n -L "$SCRIPT_DIR" --arg id "${dir##*/}" --argjson sent "$sent" --argjson ended "$ended" \
+  jq -n -L "$SCRIPT_DIR" --arg id "${dir##*/}" --arg rid "ftbench:$dir" --argjson sent "$sent" --argjson ended "$ended" \
     --argjson planned "$planned" --argjson expected "$tokens" --argjson http "$http" \
     --argjson curl_exit "$curl_rc" --argjson collector_exit "$collector_rc" \
     --argjson input_tokens "$(jq length "$INPUT_IDS")" --slurpfile events "$dir/token-events.json" '
       include "npu_ft_bench_metrics";
-      {id:$id,sent:$sent,ended:$ended,planned:$planned,expected:$expected,http:$http,
+      {id:$id,rid:$rid,sent:$sent,ended:$ended,planned:$planned,expected:$expected,http:$http,
        curl_exit:$curl_exit,collector_exit:$collector_exit,input_tokens:$input_tokens,events:$events[0]} |
       summarize_request' > "$dir/result.json.tmp"
   mv "$dir/result.json.tmp" "$dir/result.json"
@@ -263,4 +263,20 @@ ft_recover() {
   if [ -n "${LOG_JOB:-}" ]; then
     ft_stop_job "$LOG_JOB"; LOG_JOB=
   fi
+}
+
+ft_collect_request_timings() {
+  local log=$1 output=$2
+  awk '{at=index($0,"NPU FT request "); if(at) print substr($0,at+15)}' "$log" |
+    jq -s --arg prefix "ftbench:$CASE_DIR/" '
+      map(select(.rid|startswith($prefix))) | sort_by(.rid,.at) | group_by(.rid) | map(
+        . as $events | (map(select(.event=="queued"))|first) as $q |
+        (map(select(.event=="scheduled"))|first) as $s |
+        (map(select(.event=="first_output"))|first) as $o |
+        (map(select(.event=="aborted_waiting"))|first) as $a |
+        {rid:.[0].rid,rank:.[0].rank,queued:$q.at,scheduled:$s.at,first_output:$o.at,aborted_waiting:$a.at,
+         queue_seconds:(if $q!=null and $s!=null then $s.at-$q.at else null end),
+         model_seconds_to_first_output:(if $s!=null and $o!=null then $o.at-$s.at else null end),
+         state:(if $a!=null and $s==null then "cancelled_in_queue" elif $o!=null then "produced_output"
+                elif $s!=null then "scheduled_without_output" else "waiting_without_schedule" end),events:$events})' > "$output"
 }

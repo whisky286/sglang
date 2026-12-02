@@ -191,6 +191,61 @@ def joiner_metadata(args, model_config, rank):
     )
 
 
+def inspect_recovery(scheduler):
+    """只读 CPU 状态；不等待构造线程、不读取设备张量。"""
+    from sglang.srt.fault_tolerance.npu_communication import get_npu_ft_communication
+
+    context = getattr(scheduler, "_ft_candidate", None)
+    future = getattr(scheduler, "_ft_candidate_future", None)
+    error = getattr(scheduler, "_ft_candidate_cleanup_error", None)
+    aborted = getattr(scheduler, "_ft_candidate_aborted", False)
+    if context is None:
+        state = "none"
+    elif aborted:
+        if error:
+            state = "cleanup_failed"
+        elif scheduler._ft_candidate_cleanup_done.is_set():
+            state = "cleaned"
+        else:
+            state = "cleanup_pending"
+    elif future is not None and future.done():
+        state = "failed" if future.exception() is not None else "ready"
+    else:
+        state = "preparing"
+    groups = current_recovery_groups()
+    owned, retired, stack = set(), 0, [groups]
+    while stack:
+        owner = stack.pop()
+        if owner is None or id(owner) in owned:
+            continue
+        owned.add(id(owner))
+        if isinstance(owner, RecoveryGroups):
+            stack.extend(owner.retired)
+        else:
+            retired += 1
+    memory = {}
+    device = getattr(scheduler, "device_module", None)
+    if not scheduler._engine_paused and device is not None:
+        for name in ("memory_allocated", "memory_reserved"):
+            try:
+                memory[name + "_bytes"] = int(getattr(device, name)())
+            except (AttributeError, RuntimeError):
+                memory[name + "_bytes"] = None
+    return {
+        "rank": scheduler.ps.dp_rank,
+        "generation": get_npu_ft_communication().generation,
+        "candidate_epoch": context.plan.membership_epoch if context else None,
+        "candidate_state": state,
+        "cleanup_error": error,
+        "candidate_groups": len(context.groups) if context else 0,
+        "retired_objects": retired,
+        **memory,
+        "running": len(getattr(getattr(scheduler, "running_batch", None), "reqs", ())),
+        "waiting": len(getattr(scheduler, "waiting_queue", ())),
+        "paused": scheduler._engine_paused,
+    }
+
+
 def prepare_survivor(scheduler, request):
     from sglang.srt.eplb.expert_location import (
         ExpertLocationMetadata,
@@ -316,13 +371,16 @@ def abort_survivor(scheduler, request):
     scheduler._ft_attempt_epoch = request.membership_epoch
     scheduler._ft_pending_prepare = None
     context = getattr(scheduler, "_ft_candidate", None)
-    if context is None or context.plan.membership_epoch != request.membership_epoch:
+    if context is None:
         scheduler._ft_candidate_aborted = True
         return
+    if context.plan.membership_epoch > request.membership_epoch:
+        raise ValueError("stale NPU candidate abort")
     if scheduler._ft_candidate_aborted:
         return
     scheduler.tp_worker.model_runner._npu_ft_preparing = False
     scheduler._ft_candidate_aborted = True
+    scheduler._ft_candidate_cleanup_error = None
     context.cancelled.set()
     done = scheduler._ft_candidate_cleanup_done = threading.Event()
 
@@ -340,7 +398,8 @@ def abort_survivor(scheduler, request):
             scheduler._ft_candidate_metadata = None
             scheduler._ft_candidate_source_map = None
             done.set()
-        except Exception:
+        except Exception as exc:
+            scheduler._ft_candidate_cleanup_error = str(exc)
             logger.exception(
                 "NPU FT candidate cleanup failed epoch=%s", request.membership_epoch
             )

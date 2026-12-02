@@ -361,6 +361,9 @@ class Scheduler(
         self.fault_tolerance_metadata_ipc_name = (
             port_args.fault_tolerance_metadata_ipc_name
         )
+        self._ft_trace_requests = server_args.enable_npu_ft_recovery and os.getenv(
+            "SGLANG_NPU_FT_TRACE_REQUESTS", "0"
+        ) == "1"
         self.schedule_policy = server_args.schedule_policy
         self.enable_priority_scheduling = server_args.enable_priority_scheduling
         self.abort_on_priority_when_disabled = (
@@ -2665,6 +2668,9 @@ class Scheduler(
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
+            if getattr(self, "_ft_trace_requests", False):
+                from sglang.srt.fault_tolerance.request_trace import trace_request
+                trace_request(self, req, "queued")
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -3565,6 +3571,10 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if getattr(self, "_ft_trace_requests", False):
+            from sglang.srt.fault_tolerance.request_trace import trace_request
+            for req in batch.reqs:
+                trace_request(self, req, "scheduled")
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
@@ -3863,6 +3873,11 @@ class Scheduler(
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
 
+        if getattr(self, "_ft_trace_requests", False):
+            from sglang.srt.fault_tolerance.request_trace import trace_request
+            for req in batch.reqs:
+                if req.output_ids:
+                    trace_request(self, req, "first_output")
         self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
@@ -4359,6 +4374,9 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
+            if getattr(self, "_ft_trace_requests", False):
+                from sglang.srt.fault_tolerance.request_trace import trace_request
+                trace_request(self, req, "aborted_waiting")
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
                 self.tree_cache.release_aborted_request(req.rid)
@@ -4704,6 +4722,7 @@ class Scheduler(
         )
         from sglang.srt.fault_tolerance.npu_recovery import (
             abort_survivor,
+            inspect_recovery,
             install_survivor,
             poll_survivor,
             validate_cohort,
@@ -4712,6 +4731,12 @@ class Scheduler(
         try:
             if not self.server_args.enable_npu_ft_recovery:
                 raise ValueError("NPU recovery was not enabled at launch")
+            if request.command == "recover_inspect":
+                import json
+                return FaultToleranceCommandReqOutput(
+                    request_id=request.request_id, rank=self.ps.dp_rank, success=True,
+                    message=json.dumps(inspect_recovery(self)),
+                )
             if request.membership_epoch < get_npu_ft_communication().generation:
                 raise ValueError("stale NPU recovery command")
             if request.command == "recover_pause":

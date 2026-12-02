@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import os
@@ -28,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 WATCHDOG_LEASE_SWEEP_INTERVAL_SEC = 1
 WATCHDOG_LEASE_TIMEOUT_SEC = 5
+
+
+class RecoveryPreparationCancelled(RuntimeError):
+    pass
 
 
 @dataclasses.dataclass
@@ -78,6 +83,8 @@ class FaultToleranceManager:
         self._recovering_epoch = None
         self._recovering_phase = None
         self._recovery_exited_ranks: set[int] = set()
+        self._prepare_interrupt = None
+        self._cancel_recovery_epoch = None
 
     def bind_event_loop(self, loop) -> None:
         if self.event_loop is loop:
@@ -90,11 +97,81 @@ class FaultToleranceManager:
         self.asyncio_tasks = set()
 
     def status(self) -> tuple[int, dict]:
-        return 200, self.state.status_response()
+        body = self.state.status_response()
+        body.update(
+            membership_epoch=self.state.membership_epoch,
+            serving_membership_epoch=self.state.serving_membership_epoch,
+            recovery={
+                "epoch": self._recovering_epoch,
+                "phase": self._recovering_phase,
+                "operation_in_progress": self.state.ft_operation_in_progress,
+                "admission_open": not self.should_reject_admission(),
+            },
+        )
+        return 200, body
+
+    async def _inspect_recovery(self, timeout):
+        if not getattr(self.server_args, "enable_npu_ft_recovery", False):
+            return 400, ft_failure("recovery inspection requires NPU recovery")
+        try:
+            schedulers = await self._send_command_collect(
+                command="recover_inspect",
+                target_ranks=self.state.expected_dp_ranks(),
+                timeout_sec=min(timeout, 5),
+                membership_epoch=self.state.membership_epoch,
+            )
+        except Exception as exc:
+            return 503, ft_failure(f"recovery inspection failed: {exc}")
+        _, body = self.status()
+        body.update(success=True, schedulers=schedulers)
+        return 200, body
+
+    def _cancel_recovery(self, epoch):
+        if self._recovering_phase != "prepare" or epoch != self._recovering_epoch:
+            return 409, ft_failure("cancel_requires_current_prepare_epoch")
+        self._cancel_recovery_epoch = epoch
+        self._prepare_interrupt.set()
+        return 200, {
+            "success": True,
+            "message": "recovery_cancel_requested",
+            "membership_epoch": epoch,
+        }
+
+    def _interrupt_preparation_on_fault(self):
+        if self._recovering_phase == "prepare" and self._prepare_interrupt is not None:
+            self._prepare_interrupt.set()
+
+    def _check_preparation_interrupt(self):
+        if self._prepare_interrupt.is_set():
+            if self._cancel_recovery_epoch == self._recovering_epoch:
+                raise RecoveryPreparationCancelled("recover_prepare_cancelled")
+            raise RuntimeError("membership fault invalidated NPU preparation")
+
+    async def _collect_preparation(self, **kwargs):
+        # 进程退出或显式取消时，不等待失联成员的 ACK 一直超时。
+        command = asyncio.create_task(self._send_command_collect(**kwargs))
+        interrupted = asyncio.create_task(self._prepare_interrupt.wait())
+        try:
+            await asyncio.wait(
+                (command, interrupted), return_when=asyncio.FIRST_COMPLETED
+            )
+            self._check_preparation_interrupt()
+            return await command
+        finally:
+            for task in (command, interrupted):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(command, interrupted, return_exceptions=True)
 
     def _parse_apply_args(self, obj: Dict[str, Any]) -> Tuple[str, List[int], int]:
         instruction = obj["instruction"]
-        if instruction not in ("retry", "scale_down", "recover"):
+        if instruction not in (
+            "retry",
+            "scale_down",
+            "recover",
+            "cancel_recover",
+            "inspect_recovery",
+        ):
             raise ValueError(f"unsupported instruction: {instruction}")
         params = obj["params"]
         timeout = params.get("timeout", self.server_args.fault_tolerance_timeout)
@@ -113,6 +190,10 @@ class FaultToleranceManager:
             raise ValueError("rank out of range")
         if len(set(ranks)) != len(ranks):
             raise ValueError("ranks must be unique")
+        if instruction == "cancel_recover":
+            epoch = params.get("membership_epoch")
+            if type(epoch) is not int or epoch <= 0:
+                raise ValueError("cancel requires a positive membership_epoch")
         if instruction == "recover":
             drain_timeout = params.get("drain_timeout", timeout)
             if (
@@ -129,6 +210,10 @@ class FaultToleranceManager:
             instruction, ranks, timeout = self._parse_apply_args(obj)
         except Exception as exc:
             return 400, ft_failure(f"invalid params: {exc}")
+        if instruction == "inspect_recovery":
+            return await self._inspect_recovery(timeout)
+        if instruction == "cancel_recover":
+            return self._cancel_recovery(obj["params"]["membership_epoch"])
         if self.state.ft_operation_in_progress:
             return 409, ft_failure("ft_operation_in_progress")
 
@@ -232,6 +317,8 @@ class FaultToleranceManager:
         epoch = st.membership_epoch
         self._recovering_epoch = epoch
         self._recovering_phase = "prepare"
+        self._prepare_interrupt = asyncio.Event()
+        self._cancel_recovery_epoch = None
         self._recovery_exited_ranks.clear()
         previous = st.expand_dp_mask_to_global_rank_mask(st.expected_dp_mask)
         target = [True] * st.dp_size
@@ -243,7 +330,7 @@ class FaultToleranceManager:
         )
         try:
             async with asyncio.timeout(timeout):
-                await self._send_command_collect(
+                await self._collect_preparation(
                     command="recover_prepare",
                     target_ranks=survivors,
                     timeout_sec=timeout,
@@ -251,6 +338,7 @@ class FaultToleranceManager:
                     previous_active_mask=previous,
                     membership_epoch=epoch,
                 )
+                self._check_preparation_interrupt()
                 await self.send_to_dpc(
                     [0],
                     FaultToleranceDPCRecoverReqInput(
@@ -264,7 +352,7 @@ class FaultToleranceManager:
                         raise RuntimeError(
                             "membership fault invalidated NPU preparation"
                         )
-                    ready = await self._send_command_collect(
+                    ready = await self._collect_preparation(
                         command="recover_poll",
                         target_ranks=survivors,
                         timeout_sec=timeout,
@@ -273,6 +361,7 @@ class FaultToleranceManager:
                     if ready == set(survivors):
                         break
                     await asyncio.sleep(0.05)
+                self._check_preparation_interrupt()
                 if st.has_incident() or self._recovery_exited_ranks:
                     raise RuntimeError(
                         "membership fault invalidated ready NPU candidate"
@@ -304,6 +393,7 @@ class FaultToleranceManager:
             finally:
                 self._recovering_epoch = None
                 self._recovering_phase = None
+                self._prepare_interrupt = None
                 st.ft_operation_in_progress = False
                 if not st.has_incident():
                     st.cluster_paused = False
@@ -315,11 +405,17 @@ class FaultToleranceManager:
             )
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            return (408 if isinstance(exc, TimeoutError) else 503), ft_failure(
-                f"recover_prepare_failed: {exc}"
+            code = (
+                409
+                if isinstance(exc, RecoveryPreparationCancelled)
+                else 408
+                if isinstance(exc, TimeoutError)
+                else 503
             )
+            return code, ft_failure(f"recover_prepare_failed: {exc}")
         prepared = time.monotonic()
         self._recovering_phase = "switch"
+        self._prepare_interrupt = None
         logger.info(
             "NPU FT switch started epoch=%s prepare_sec=%.3f; admission closed",
             epoch,
@@ -450,6 +546,8 @@ class FaultToleranceManager:
             self.state.cluster_paused = paused_before
         if not ranks.active and self.state.has_incident() and self.on_incident:
             self.on_incident("NPU scheduler process exited")
+        if self.state.has_incident() or self._recovery_exited_ranks:
+            self._interrupt_preparation_on_fault()
         self._finish_shutdown_if_ready()
         return self._route_after_observation(self._auto_recover_ready_dps())
 
@@ -524,6 +622,7 @@ class FaultToleranceManager:
 
     def handle_rank_fault(self, event: FaultToleranceRankFaultOutput) -> None:
         self.state.observe_rank_fault(event.rank)
+        self._interrupt_preparation_on_fault()
         if self.state.has_incident() and self.on_incident:
             self.on_incident("NPU scheduler reported a fault")
         logger.warning(
@@ -571,7 +670,7 @@ class FaultToleranceManager:
         active_global_rank_mask: Optional[List[bool]] = None,
         membership_epoch: Optional[int] = None,
         previous_active_mask: Optional[List[bool]] = None,
-    ) -> set[int]:
+    ) -> set[int] | dict[int, dict]:
         targets = set(target_ranks)
         if not targets:
             return set()
@@ -599,6 +698,10 @@ class FaultToleranceManager:
             raise RuntimeError(
                 f"fault tolerance command {command} failed: {pending.failed}"
             )
+        if command == "recover_inspect":
+            return {
+                rank: json.loads(message) for rank, message in pending.messages.items()
+            }
         if command == "recover_poll":
             return {
                 rank for rank, message in pending.messages.items() if message == "ready"

@@ -1527,6 +1527,7 @@ class FaultToleranceCommandReqInput(BaseReq, kw_only=True):
         "recover_pause",
         "recover_prepare",
         "recover_poll",
+        "recover_inspect",
         "recover_abort",
         "recover_install",
         "recover_validate",
