@@ -106,6 +106,7 @@ ft_request() {
 ft_wait_progress() { while [ ! -f "$1/result.json" ]; do sleep 0.01; done; }
 start_load() { mkdir -p "$CASE_DIR/load"; }; finish_load() { :; }
 admission_probes() {
+  [ "$2" = -1 ] && [ "$3" = 30 ] || return 1
   mkdir -p "$1/probe"
   printf '%s' '{"sent":11,"ended":13,"duration":2,"outcome":"normal"}' > "$1/probe/result.json"
 }
@@ -116,7 +117,7 @@ ft_recover() {
 }
 window_summary() { printf '[]' > "$1/requests.json"; printf '{}' > "$1/summary.json"; }
 server_stop() { touch "$CASE_DIR/stopped"; }
-DRAIN_AFTER_TOKENS=256; LOAD_RATE=0.2; WINDOW=600; FT_EXPECT_PARALLEL=1
+DRAIN_AFTER_TOKENS=256; LOAD_RATE=0.05; PROBE_TIMEOUT=30; WINDOW=600; FT_EXPECT_PARALLEL=1
 parallel_capacity 1
 """
         self.shell(code)
@@ -124,6 +125,28 @@ parallel_capacity 1
         self.assertTrue(report["overlap_pass"])
         self.assertEqual(report["control_elapsed"], 14)
         self.assertTrue((self.path / "case/stopped").exists())
+
+    def test_dispatch_budget_catches_warmup_and_batched_prefill_overflow(self):
+        for cap, running, success in ((128, 8, False), (256, 8, False), (512, 8, True), (512, 16, False), (1024, 16, True), ("bad", 8, False)):
+            with self.subTest(cap=cap, running=running):
+                result = self.shell(f"ft_validate_dispatch_cap {cap} {running}", check=False)
+                self.assertEqual(result.returncode == 0, success)
+                if not success:
+                    self.assertIn("STOP:", result.stderr)
+
+    def test_new_load_can_prove_overlap_but_eventual_completion_cannot(self):
+        expression = 'include "npu_parallel_recovery_metrics"; parallel_summary(10;20;22;.load;[];.long;{})'
+        long = {"sent":9,"ended":30,"outcome":"normal","increments":[{"at":12,"count":4}]}
+        for end, expected in ((19, True), (25, False)):
+            with self.subTest(end=end):
+                load = {"sent":11,"ended":end,"outcome":"normal","increments":[{"at":13,"count":2}],"ttft":2,"tpot":1,"send_lag":0}
+                result = subprocess.run(["jq", "-c", "-L", str(BENCH), expression], input=json.dumps({"load":[load],"long":long}), text=True, capture_output=True, check=True)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["overlap_pass"], expected)
+                self.assertEqual(report["new_load_completed_during_prepare"], int(expected))
+                self.assertEqual(report["new_probes_completed_during_prepare"], 0)
+                self.assertEqual(report["new_requests_started_during_prepare"], 1)
+                self.assertNotIn("qualified", report["prepare_load"])
 
     @staticmethod
     def driver_functions():

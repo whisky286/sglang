@@ -1,6 +1,6 @@
 # 原 rank 并行容量恢复：实现与验收
 
-本分支把“先等所有生成请求结束，再补卡”改为“存活成员继续服务，新成员同时准备，最后全员暂停切换”。已有请求留在原 Scheduler，KV 不迁移，也不通过前端重放。**本轮只完成本机控制检查；NPU 上能否重叠、暂停多久、吞吐和延迟是否改善，均未验证。**
+本分支把“先等所有生成请求结束，再补卡”改为“存活成员继续服务，新成员同时准备，最后全员暂停切换”。已有请求留在原 Scheduler，KV 不迁移，也不通过前端重放。**后续 NPU 单轮已完成恢复，并观察到准备期间持续输出；严格的“新请求在准备期间完成”检查尚未通过。验收脚本已据日志修正，修正后仍待 NPU 复验，见第 8 节。**
 
 代码起点为 `10334c884d75160b54c743b3eee304fed0ff993e`，分支为 `parallel-capacity-recovery`。独立 worktree 位于原仓库的 `.cache/codex-worktrees/parallel-capacity-recovery`。原工作区和请求续推分支未切换；本实现不依赖请求续推。
 
@@ -70,11 +70,11 @@
 
 ## 5. 本机检查与实机证据分开记录
 
-2026-12-02 本机隔离 CPU 回归已完成，使用仓库实际控制模块、实际 msgspec 控制结构、实际 Scheduler 方法，替代重量级服务导入。覆盖准备接入、旧请求不阻止准备、后台不安装活动对象、快照变化拒绝、同边界暂停、候选清理、超时/取消/再次故障、迟到退出不关闭接入、切换取消停止服务、KV 请求表还原，以及 Shell/jq 指标。它不是完整 HTTP/NPU 服务测试。
+2026-12-02 初版的本机隔离 CPU 回归已完成，使用仓库实际控制模块、实际 msgspec 控制结构、实际 Scheduler 方法，替代重量级服务导入。覆盖准备接入、旧请求不阻止准备、后台不安装活动对象、快照变化拒绝、同边界暂停、候选清理、超时/取消/再次故障、迟到退出不关闭接入、切换取消停止服务、KV 请求表还原，以及 Shell/jq 指标。它不是完整 HTTP/NPU 服务测试。
 
 本机真实 Gloo 多进程探针完成 4→3→4，存活 PID 不变、补回 rank 的 PID 改变，求和 10→7→10。该探针范围只有候选组，不包含后台模型加载、MC2 或真实请求 KV。
 
-历史 `3060ee7955` 的用户 NPU 记录证明串行单轮恢复，不能当成本轮并行恢复证据。本轮没有可用 NPU 连接，未执行下方服务实验。
+历史 `3060ee7955` 的用户 NPU 记录证明串行单轮恢复，不能当成本轮并行恢复证据。初版交付时没有可用 NPU 连接；随后用户通过交接仓库回传了实机结果，见第 8 节。
 
 在已装好开发依赖的环境，运行本机/CPU 测试的完整命令：
 
@@ -99,12 +99,16 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-FT_PORT=31000 FT_LOAD_RATE=0.2 FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
 bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 1 --window 600 \
   --output "artifacts/npu_ft/parallel-check-$(date +%Y%m%d-%H%M%S)"
 ```
 
-它先杀当轮 rank 1、完成缩容并确认三卡生成。随后在 1536 token 长流运行时，以固定发送计划继续发送 256 token 请求，同时每秒发送一个 1 token 接入探针，再发起 recover。恢复后检查四卡状态、新 rank 实际生成、存活 PID/创建时间不变、长流正常 length 结束。失败保留服务和全部现场，不自动重试恢复。
+它先杀当轮 rank 1、完成缩容并确认三卡生成。随后在 1536 token 长流运行时，以固定发送计划继续发送 256 token 请求，同时每秒发送一个 1 token 接入探针，探针由正常路由分配，不固定到长流所在的 rank 0，再发起 recover。恢复后检查四卡状态、新 rank 实际生成、存活 PID/创建时间不变、长流正常 length 结束。失败保留服务和全部现场，不自动重试恢复。
 
 脚本要求准备期间既有真实输出 token，也有准备开始后新接收并完成的请求。长请求还须跨过最终切换。若准备太快、探针恰未命中，或长请求提前结束，会报“证据不足”，不能把它记为功能失败或通过。
 
@@ -112,7 +116,11 @@ bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 1 --window 600 \
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-FT_PORT=31000 FT_LOAD_RATE=0.2 FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
 bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 5 --window 600 \
   --output "artifacts/npu_ft/parallel-five-$(date +%Y%m%d-%H%M%S)"
 ```
@@ -126,7 +134,11 @@ SERIAL_SOURCE="$PWD/.cache/npu-parallel-serial-baseline"
 git worktree add --detach "$SERIAL_SOURCE" 10334c884d75160b54c743b3eee304fed0ff993e
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
 FT_SERVING_SOURCE="$SERIAL_SOURCE" FT_EXPECT_PARALLEL=0 \
-FT_PORT=31000 FT_LOAD_RATE=0.2 FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
 bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 5 --window 600 \
   --output "artifacts/npu_ft/serial-five-$(date +%Y%m%d-%H%M%S)"
 ```
@@ -153,7 +165,11 @@ rg -n 'NPU FT prepare started|NPU FT switch started|NPU FT switch boundary|NPU F
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-FT_PORT=31000 FT_LOAD_RATE=0.2 FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_DRAIN_TOKENS=256 \
 bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 1 --window 600 \
   --output artifacts/npu_ft/parallel-prepare-exit
 ```
@@ -198,3 +214,57 @@ rg -n 'prepare aborted|candidate cleanup|NPU replacement|Traceback' \
 ```
 
 回传整个实验目录，并保留最早异常、HTTP 响应、进程身份、原始 SSE 和环境清单。不要在 recover 结果未知时重复 POST。准备期间再次杀存活 rank 会触发原有故障中断策略；本轮 CPU 已检查方案失效，但真实 NPU 多故障和同服务多轮仍未验证。
+
+## 8. 2026-12-02 实机首轮：恢复成功，探针排队导致严格判据未通过
+
+证据固定到交接仓库 [8f47204](https://github.com/whisky286/sglang-handoff/tree/8f47204aa73ba042d43a6e3325660f651496cec2/validation/2026-12-02-parallel)，服务代码为 `bf10e41d65`。以下是用户/实机验证方回传，不是本机 Agent 直接执行。
+
+| 项目 | 实机结果与范围 |
+|---|---|
+| 恢复事务 | 4→3→4 成功，全部 healthy，新 rank 1 实际生成 |
+| 准备／切换／总时间 | 30.281／4.601／34.883 秒；切换时间包括协调、安装、试跑和路由确认 |
+| 准备与推理重叠 | 准备期间收到 834 个有效输出 token；新 rank 19:29:01–19:29:16 加载权重时，存活成员持续 Decode |
+| 旧长请求 | 1536 token，normal/length，跨切换；最大输出间隔 4.620 秒，与控制切换时间相近 |
+| 准备期间普通新请求 | 7 条最终正常完成；DP2/DP3 的 Prefill/Decode 证明有准备开始后到达的新请求被执行，但这不等于它们全部在准备窗口内结束 |
+| 严格探针检查 | 0 条准备开始后到达的探针在准备结束前完成，原 `overlap_pass=false` 继续保留 |
+
+第一次预热失败来自脚本配置错误：脚本固定输入 256 token，源码默认 DeepEP 每 rank 上限是 128，即使不读取 env.sh 也可能失败。不能把这次失败归因于故障恢复。修正后的驱动在未设置上限时，按每 rank 最大并发×256 设置；如果用户显式设置了不足的值，在启动任何服务前报错。默认最大并发 8、DP=4，对应每 rank 2 条，预算为 512。
+
+第二轮探针都固定发到 rank 0，而 rank 0 的两个运行位置被长流和普通负载占满。1-token 只限制输出长度，不会让它跳过排队。原脚本又只给探针 10 秒，因而它们在队列中超时。控制提交后，rank 0 在 19:29:25 继续 Decode，队列从 14 逐步降至 0（19:30:02），新 rank 1 在 19:29:22 开始 Prefill；这些证据支持排队解释，不支持切换后全局调度卡死的判断。
+
+驱动修正：
+
+- `parallel` 默认主负载从 0.2 降为 0.05 请求/秒，给功能验收留下调度空间；仍可显式设置压力负载。
+- 接入探针使用正常路由，不固定 rank 0；超时可用 `FT_PROBE_TIMEOUT` 设置，默认 30 秒。
+- 准备期间“已完成的新请求”同时统计探针和主负载。只有发送和正常完成都在准备窗口内才计入；不把窗口后才完成的请求冒充窗口内完成。
+- 单独显示准备期间开始执行的新请求数，帮助区分“没有接入”和“接入后排队”；不使用 HTTP 200 单独证明已被调度。
+- 准备窗口的延迟只展示测量值，不再用巨大占位阈值给出 `qualified=true`。
+
+修正没有改变恢复实现或 FCFS 调度，也没有给探针插队。新的严格检查仍要求准备期间同时有有效输出、且至少一个新接收请求正常完成；修正脚本尚未在 NPU 上运行。下一轮使用第 6 节的新命令，基线和候选都固定相同负载、并发、KV 和通信预算，不能把原 0.2 负载结果与新 0.05 结果直接作性能对比。
+
+交接报告说失败服务被保留；当前进程是否仍在运行未知。不要使用报告里的 PID 数字直接 kill。需要结束这次实验时，在原 NPU 仓库根目录按记录的启动时间检查身份，再停止对应主进程：
+
+```bash
+cd /home/hww/projects/sglang
+CASE_DIR=artifacts/npu_ft/parallel-check-20261202-192657/parallel-1
+source test/manual/ep/npu_ft_bench_lib.sh
+SERVER_PID=$(cat "$CASE_DIR/server/server.pid")
+SERVER_TICKS=$(jq -r 'select(.event=="server_started") | .details.start_ticks' "$CASE_DIR/events.jsonl" | tail -n 1)
+if ft_identity_matches "$SERVER_PID" "$SERVER_TICKS"; then
+  ps -p "$SERVER_PID" -o pid,ppid,lstart,args
+  kill -TERM "$SERVER_PID"
+else
+  printf '%s\n' '记录进程已退出或身份不匹配，不发送信号。'
+fi
+ss -H -ltnp 'sport = :31000'
+npu-smi info
+```
+
+确认该实验退出、端口与测试设备可用后更新分支，再执行第 6 节命令。若本地有未提交修改，Git 会要求先处理，命令不会强制覆盖：
+
+```bash
+cd /home/hww/projects/sglang
+git fetch https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+git switch parallel-capacity-recovery &&
+git merge --ff-only FETCH_HEAD
+```

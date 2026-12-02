@@ -28,7 +28,10 @@ Environment:
   FT_SERVING_SOURCE  可选，实际加载的仓库目录；用于同负载串行基线对比
   FT_EXPECT_PARALLEL 默认1，旧串行基线设0以保留不重叠结果
   FT_PORT           default 31000 (must be unused; existing servers untouched)
-  FT_LOAD_RATE      common request rate for recovery arms (default 0.2)
+  FT_LOAD_RATE      请求率：parallel默认0.05，其余模式默认0.2
+  FT_PROBE_TIMEOUT  parallel短探针超时秒数，默认30
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+                    未设置时按每卡并发×256分配；显式设置不足则启动前报错
   FT_FAULT_TOKENS   trigger on this many output tokens (default 1)
   FT_DRAIN_TOKENS   rejoin after this many output tokens (default 256)
   FT_TTFT_LIMIT / FT_TPOT_LIMIT  capacity gates in seconds; set both or neither
@@ -63,17 +66,23 @@ MODEL_PATH=${MODEL_PATH:-/mnt/share/weights/DeepSeek-V2-Lite-Chat}
 FT_PORT=${FT_PORT:-31000}; BASE_URL="http://127.0.0.1:$FT_PORT"
 FAULT_RANK=1; FAULT_AFTER_TOKENS=${FT_FAULT_TOKENS:-1}; DRAIN_AFTER_TOKENS=${FT_DRAIN_TOKENS:-256}
 REQUEST_TIMEOUT=${FT_REQUEST_TIMEOUT:-120}; STATUS_TIMEOUT=${FT_STATUS_TIMEOUT:-120}
-CONTROL_TIMEOUT=${FT_CONTROL_TIMEOUT:-600}; LOAD_RATE=${FT_LOAD_RATE:-0.2}
+CONTROL_TIMEOUT=${FT_CONTROL_TIMEOUT:-600}
+DEFAULT_LOAD_RATE=0.2; [ "$MODE" != parallel ] || DEFAULT_LOAD_RATE=0.05
+LOAD_RATE=${FT_LOAD_RATE:-$DEFAULT_LOAD_RATE}
+PROBE_TIMEOUT=${FT_PROBE_TIMEOUT:-30}
 MAX_SEND_LAG=${FT_MAX_SEND_LAG:-0.25}; MAX_CLIENTS=${FT_MAX_CLIENTS:-256}
 MAX_RUNNING=${FT_MAX_RUNNING_REQUESTS:-8}; MAX_TOTAL=${FT_MAX_TOTAL_TOKENS:-4096}
 TTFT_LIMIT=${FT_TTFT_LIMIT:-}; TPOT_LIMIT=${FT_TPOT_LIMIT:-}
 SERVER_PID=; SERVER_TICKS=; SERVER_DIR=; CASE_DIR=; LOAD_JOB=; TRIGGER_JOB=; PROBE_JOB=; LOG_JOB=
 for value in "$ROUNDS" "$WINDOW" "$STEP" "$MIN_SAMPLES" "$REQUEST_TIMEOUT" "$STATUS_TIMEOUT" \
-  "$CONTROL_TIMEOUT" "$FAULT_AFTER_TOKENS" "$DRAIN_AFTER_TOKENS" "$MAX_CLIENTS" "$MAX_RUNNING" "$MAX_TOTAL" "$FT_PORT"; do
+  "$CONTROL_TIMEOUT" "$FAULT_AFTER_TOKENS" "$DRAIN_AFTER_TOKENS" "$MAX_CLIENTS" "$MAX_RUNNING" "$MAX_TOTAL" "$FT_PORT" "$PROBE_TIMEOUT"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || { ft_fail "expected positive integer: $value"; exit 2; }
 done
 [ "$FAULT_AFTER_TOKENS" -lt 1536 ] && [ "$DRAIN_AFTER_TOKENS" -lt 1536 ] && [ "$STEP" -le 600 ] || exit 2
 [ "$FT_PORT" -le 65535 ] || exit 2
+PER_RANK_RUNNING=$((MAX_RUNNING / 4))
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:-$((PER_RANK_RUNNING * 256))}
+ft_validate_dispatch_cap "$SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK" "$MAX_RUNNING"
 if [ -n "$TTFT_LIMIT" ] || [ -n "$TPOT_LIMIT" ]; then
   jq -en --arg a "$TTFT_LIMIT" --arg b "$TPOT_LIMIT" \
     '($a|tonumber)>0 and ($b|tonumber)>0' >/dev/null
@@ -107,12 +116,14 @@ jq -n --arg mode "$MODE" --arg model "$MODEL_PATH" --arg base_url "$BASE_URL" \
   --argjson step "$STEP" --argjson samples "$MIN_SAMPLES" --arg rate "$LOAD_RATE" \
   --argjson fault_tokens "$FAULT_AFTER_TOKENS" --argjson drain_tokens "$DRAIN_AFTER_TOKENS" \
   --argjson max_running "$MAX_RUNNING" --argjson max_total "$MAX_TOTAL" \
+  --argjson probe_timeout "$PROBE_TIMEOUT" --argjson dispatch_cap "$SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK" \
   --argjson request_timeout "$REQUEST_TIMEOUT" --argjson status_timeout "$STATUS_TIMEOUT" \
   --argjson control_timeout "$CONTROL_TIMEOUT" --argjson max_lag "$MAX_SEND_LAG" --argjson clients "$MAX_CLIENTS" \
   '{mode:$mode,model:$model,base_url:$base_url,rounds:$rounds,rates:($rates|split(",")|map(tonumber)),
     window:$window,step:$step,min_samples:$samples,load_rate:($rate|tonumber),
     fault_after_tokens:$fault_tokens,drain_after_tokens:$drain_tokens,
     max_running_requests:$max_running,max_total_tokens:$max_total,
+    probe_timeout_seconds:$probe_timeout,dispatch_cap_per_rank:$dispatch_cap,
     request_timeout_seconds:$request_timeout,status_timeout_seconds:$status_timeout,
     control_timeout_seconds:$control_timeout,max_send_lag_seconds:$max_lag,max_clients:$clients,
     clock:"Linux /proc/uptime",clock_resolution_seconds:0.01,
@@ -203,7 +214,7 @@ server_start() {
     --disable-radix-cache --mem-fraction-static 0.5 --max-running-requests "$MAX_RUNNING"
     --max-total-tokens "$MAX_TOTAL" --context-length 2048 --watchdog-timeout 300
     --nnodes 1 --node-rank 0 --trust-remote-code --host 127.0.0.1 --port "$FT_PORT")
-  printf '%q ' env DEEP_USE_MODE=ops SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0 \
+  printf '%q ' env "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK" DEEP_USE_MODE=ops SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0 \
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=0 "PYTHONPATH=$SERVING_SOURCE/python${PYTHONPATH:+:$PYTHONPATH}" \
     "${launch[@]}" > "$SERVER_DIR/launch-command.txt"
   printf '\n' >> "$SERVER_DIR/launch-command.txt"
@@ -389,10 +400,10 @@ capacity() {
   server_stop
 }
 admission_probes() {
-  local dir=$1 index=0
+  local dir=$1 rank=${2:-0} limit=${3:-10} index=0
   mkdir -p "$dir"
   while [ ! -e "$dir/stop" ]; do
-    ft_request "$dir/probe-$index" 1 0 "$(ft_now)" 10 &
+    ft_request "$dir/probe-$index" 1 "$rank" "$(ft_now)" "$limit" &
     index=$((index + 1)); sleep 1
   done
   wait
@@ -469,7 +480,8 @@ parallel_capacity() {
   start=$(ft_now)
   end=$(awk -v s="$start" -v w="$WINDOW" 'BEGIN{print s+w}')
   start_load "$CASE_DIR/load" "$LOAD_RATE" "$start" "$end"
-  admission_probes "$CASE_DIR/admission" & PROBE_JOB=$!
+  mkdir -p "$CASE_DIR/admission"
+  admission_probes "$CASE_DIR/admission" -1 "$PROBE_TIMEOUT" & PROBE_JOB=$!
   ft_track_job "$PROBE_JOB"
   ft_recover
   end=$(ft_now)

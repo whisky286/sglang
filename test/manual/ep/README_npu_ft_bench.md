@@ -125,4 +125,4 @@ python3 -m unittest discover -s test/registered/unit/fault_tolerance \
 
 ## 并行容量恢复分支
 
-`parallel-capacity-recovery` 不再等待请求排空，原 `drain` 用例中的 408／全程拒绝接入判据不适用。请使用 [并行恢复验收](README_parallel_capacity_recovery.md) 中的完整 `parallel` 命令。`all` 在该分支依次运行 recovery、capacity、parallel；新增模式会保存准备期间 token 输出、新接收并完成的请求、跨切换长流、PID 对照及准备／切换／总时间。本轮 NPU 性能尚未验证。
+`parallel-capacity-recovery` 不再等待请求排空，原 `drain` 用例中的 408／全程拒绝接入判据不适用。请使用 [并行恢复验收](README_parallel_capacity_recovery.md) 中的完整 `parallel` 命令。`all` 在该分支依次运行 recovery、capacity、parallel；新增模式会保存准备期间 token 输出、新接收并完成的请求、跨切换长流、PID 对照及准备／切换／总时间。单轮 NPU 已确认恢复及准备期间持续输出，严格短探针检查因排队未通过；修正后的 `parallel` 驱动尚待实机复验，详情见并行恢复验收第 8 节。

@@ -8,6 +8,19 @@ ft_event() {
   jq -nc --arg event "$name" --argjson at "$(ft_now)" --argjson details "$details" \
     '{event:$event,at:$at,details:$details}' >> "$CASE_DIR/events.jsonl"
 }
+# 固定输入为256 token；同一卡可能同时预填充多个请求，通信上限必须容纳整批。
+ft_validate_dispatch_cap() {
+  local cap=$1 running=$2 per_rank required
+  [[ "$cap" =~ ^[1-9][0-9]*$ ]] || { ft_fail "DeepEP dispatch cap must be a positive integer: $cap"; return 1; }
+  per_rank=$((running / 4))
+  [ "$per_rank" -ge 1 ] || { ft_fail "TP=DP=EP=4 requires FT_MAX_RUNNING_REQUESTS >= 4"; return 1; }
+  required=$((per_rank * 256))
+  [ "$cap" -ge "$required" ] || {
+    ft_fail "DeepEP dispatch cap=$cap is below this workload's per-rank prefill budget=$required; set SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$required before running"
+    return 1
+  }
+}
+
 ft_start_ticks() {
   local stat rest
   IFS= read -r stat < "${FT_PROC_ROOT:-/proc}/$1/stat" || return 1
