@@ -158,6 +158,14 @@ bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 1 --window 600 \
   --output artifacts/npu_ft/parallel-prepare-exit
 ```
 
+终端 3 可以先发起一条独立长流，看到持续输出后再到终端 2 注入故障。这条 curl 不由压测脚本管理，因此脚本报错停止采样后，仍可观察服务是否继续完成已有请求：
+
+```bash
+curl --noproxy '*' --connect-timeout 2 --max-time 900 -N -sS \
+  http://127.0.0.1:31000/generate -H 'Content-Type: application/json' \
+  -d '{"text":"Write a detailed numbered explanation of distributed inference and keep generating until the token limit.","routed_dp_rank":0,"stream":true,"sampling_params":{"temperature":0,"max_new_tokens":1536,"ignore_eos":true}}'
+```
+
 终端 2 在新 rank 1 启动、尚未出现本轮 switch started 时执行。只查本次服务的后代进程；发现已经切换则停止注入，不复用旧 PID：
 
 ```bash
@@ -177,7 +185,7 @@ else
 fi
 ```
 
-检查与 kill 间仍有竞态。如果日志显示 switch 已开始，按切换失败分析，不能把它当成准备失败的回滚证据。准备失败的预期是实验脚本报失败并保留现场，服务状态仍为健康三卡，已有长流继续输出，下面的新请求正常生成：
+检查与 kill 间仍有竞态。如果日志显示 switch 已开始，按切换失败分析，不能把它当成准备失败的回滚证据。准备失败的预期是实验脚本报失败并保留服务现场，服务状态仍为健康三卡，终端 3 的独立长流继续输出，下面的新请求正常生成。脚本会结束它自己启动的客户端，不能把脚本采样流停止当作服务中断证据：
 
 ```bash
 curl --noproxy '*' --connect-timeout 2 --max-time 5 -sS \
