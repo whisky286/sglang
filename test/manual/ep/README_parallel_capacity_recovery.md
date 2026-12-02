@@ -2,7 +2,7 @@
 
 本分支把“先等所有生成请求结束，再补卡”改为“存活成员继续服务，新成员同时准备，最后全员暂停切换”。已有请求留在原 Scheduler，KV 不迁移，也不通过前端重放。**本轮只完成本机控制检查；NPU 上能否重叠、暂停多久、吞吐和延迟是否改善，均未验证。**
 
-代码起点为 `10334c884d75160b54c743b3eee304fed0ff993e`，分支为 `codex/parallel-capacity-recovery`。独立 worktree 位于原仓库的 `.cache/codex-worktrees/parallel-capacity-recovery`。原工作区和请求续推分支未切换；本实现不依赖请求续推。
+代码起点为 `10334c884d75160b54c743b3eee304fed0ff993e`，分支为 `parallel-capacity-recovery`。独立 worktree 位于原仓库的 `.cache/codex-worktrees/parallel-capacity-recovery`。原工作区和请求续推分支未切换；本实现不依赖请求续推。
 
 ## 1. 原链路的停顿发生在哪里
 
