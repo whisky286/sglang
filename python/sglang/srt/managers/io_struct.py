@@ -1526,6 +1526,9 @@ class FaultToleranceCommandReqInput(BaseReq, kw_only=True):
         "recover_check_idle",
         "recover_pause",
         "recover_prepare",
+        "recover_poll",
+        "recover_abort",
+        "recover_install",
         "recover_validate",
         "recover_commit",
     ]
@@ -1859,6 +1862,7 @@ class FaultToleranceDPCRecoverReqInput(BaseReq, kw_only=True):
     target_dp_ranks: List[int]
     membership_epoch: int
     previous_active_mask: List[bool]
+    cancel: bool = False
 
 
 class ActiveRanksUpdateReqOutput(BaseReq, kw_only=True):

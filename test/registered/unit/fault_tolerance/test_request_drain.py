@@ -159,75 +159,31 @@ class TestRequestDrain(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                         timeout=0.01,
                     )
 
-    async def test_incident_and_cancel_before_switch_release_admission(self):
-        for mode in ("timeout", "incident", "cancel", "check_failed"):
-            with self.subTest(mode=mode):
-                manager = make_manager(lambda: mode != "check_failed")
-                manager._failstop = Mock(
-                    side_effect=AssertionError("must not fail-stop")
-                )
-
-                async def failed_probe(**kwargs):
-                    self.assertTrue(manager.should_reject_admission())
-                    raise RuntimeError("probe failed")
-
-                manager._send_command_collect = AsyncMock(side_effect=failed_probe)
-                manager._publish_route_dp_mask = AsyncMock()
-                task = asyncio.create_task(
-                    manager.apply(
-                        {
-                            "instruction": "recover",
-                            "params": {"ranks": [1], "drain_timeout": 0.02},
-                        }
-                    )
-                )
-                await asyncio.sleep(0)
-                if not task.done():
-                    self.assertTrue(manager.should_reject_admission())
-                if mode == "incident":
-                    manager.state.observe_rank_fault(0)
-                if mode == "cancel":
-                    task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await task
-                else:
-                    status, body = await task
-                    self.assertEqual(
-                        status,
-                        {"timeout": 408, "incident": 409, "check_failed": 503}[mode],
-                    )
-                    self.assertFalse(body["success"])
-                self.assertFalse(manager.state.ft_operation_in_progress)
-                self.assertEqual(manager.state.membership_epoch, 1)
-                self.assertIsNone(manager._recovering_epoch)
-                manager.send_to_dpc.assert_not_awaited()
-                manager._publish_route_dp_mask.assert_not_awaited()
-                manager._failstop.assert_not_called()
-                self.assertEqual(manager.should_reject_admission(), mode == "incident")
-
-    async def test_accepted_request_finishes_before_pause_or_spawn(self):
+    async def test_accepted_request_does_not_block_parallel_prepare(self):
         requests = {"long": object()}
         manager = make_manager(lambda: bool(requests))
         events = []
 
         async def command(**kwargs):
             events.append(kwargs["command"])
-            self.assertFalse(requests)
-            self.assertTrue(manager.should_reject_admission())
+            self.assertTrue(requests)
+            self.assertEqual(
+                manager.should_reject_admission(),
+                kwargs["command"] not in ("recover_prepare", "recover_poll"),
+            )
             return set(kwargs["target_ranks"])
 
         manager._send_command_collect = AsyncMock(side_effect=command)
         manager._publish_route_dp_mask = AsyncMock()
-        task = asyncio.create_task(
-            manager.apply({"instruction": "recover", "params": {"ranks": [1]}})
+        self.assertEqual(
+            (await manager.apply({"instruction": "recover", "params": {"ranks": [1]}}))[
+                0
+            ],
+            200,
         )
-        await asyncio.sleep(0.01)
-        self.assertEqual(events, [])
-        manager.send_to_dpc.assert_not_awaited()
-        requests.clear()
-        self.assertEqual((await task)[0], 200)
-        self.assertEqual(events[:2], ["recover_check_idle", "recover_pause"])
-        self.assertEqual(manager.state.membership_epoch, 2)
+        self.assertEqual(events[:2], ["recover_prepare", "recover_poll"])
+        self.assertNotIn("recover_check_idle", events)
+        self.assertTrue(requests)
         self.assertFalse(manager.should_reject_admission())
 
     async def test_collect_idle_uses_every_rank_message_and_ignores_duplicate(self):

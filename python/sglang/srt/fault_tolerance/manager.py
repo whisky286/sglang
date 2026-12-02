@@ -10,7 +10,6 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from sglang.srt.fault_tolerance.controller import FaultToleranceState, ft_failure
-from sglang.srt.fault_tolerance.request_drain import RequestDrainError, drain_requests
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
     ActiveRanksUpdateReqOutput,
@@ -77,6 +76,7 @@ class FaultToleranceManager:
         self._route_dp_mask = [True] * server_args.dp_size
         self._process_event_floor_epoch = 0
         self._recovering_epoch = None
+        self._recovering_phase = None
         self._recovery_exited_ranks: set[int] = set()
 
     def bind_event_loop(self, loop) -> None:
@@ -142,6 +142,12 @@ class FaultToleranceManager:
                     drain_timeout=obj["params"].get("drain_timeout", timeout),
                 )
             return await self._apply_scale_down(ranks, timeout)
+        except asyncio.CancelledError:
+            if self._recovering_phase == "switch":
+                self._failstop(
+                    "NPU recovery cancelled after switch began; serving state may have changed"
+                )
+            raise
         except Exception as exc:
             self._failstop(f"fault tolerance apply {instruction} failed: {exc}")
 
@@ -219,74 +225,118 @@ class FaultToleranceManager:
         if not any(0 in owned for _, owned in self._watchdog_leases.values()):
             return 409, ft_failure("recover_requires_live_local_watchdog")
         st.ft_operation_in_progress = True
-        if self.pending_requests is not None:
-
-            async def check_idle(remaining):
-                idle = await self._send_command_collect(
-                    command="recover_check_idle",
-                    target_ranks=st.expected_dp_ranks(),
-                    timeout_sec=remaining,
-                    membership_epoch=st.membership_epoch,
-                )
-                return idle == set(st.expected_dp_ranks())
-
-            try:
-                logger.info(
-                    "NPU FT recovery drain started; admission closed; pending_requests=%s",
-                    bool(self.pending_requests()),
-                )
-                await drain_requests(
-                    pending=self.pending_requests,
-                    check_idle=check_idle,
-                    has_incident=st.has_incident,
-                    timeout=timeout if drain_timeout is None else drain_timeout,
-                )
-            except RequestDrainError as exc:
-                st.ft_operation_in_progress = False
-                logger.warning("NPU FT recovery drain stopped: %s", exc)
-                return exc.status, ft_failure(str(exc))
-            except BaseException:
-                # No groups have changed; cancellation must not wedge admission.
-                st.ft_operation_in_progress = False
-                raise
-            logger.info("NPU FT recovery drain complete; starting membership recovery")
+        # 操作锁只限制并发控制操作，准备期间仍接收请求。
+        # 失败尝试也消耗轮次，避免旧进程和迟到结果混入下一轮。
+        started = time.monotonic()
         st.membership_epoch += 1
-        self._recovering_epoch = st.membership_epoch
+        epoch = st.membership_epoch
+        self._recovering_epoch = epoch
+        self._recovering_phase = "prepare"
         self._recovery_exited_ranks.clear()
         previous = st.expand_dp_mask_to_global_rank_mask(st.expected_dp_mask)
         target = [True] * st.dp_size
         survivors = st.expected_dp_ranks()
+        logger.info(
+            "NPU FT prepare started epoch=%s survivors=%s; admission open",
+            epoch,
+            survivors,
+        )
+        try:
+            async with asyncio.timeout(timeout):
+                await self._send_command_collect(
+                    command="recover_prepare",
+                    target_ranks=survivors,
+                    timeout_sec=timeout,
+                    active_global_rank_mask=[True] * st.global_rank_count,
+                    previous_active_mask=previous,
+                    membership_epoch=epoch,
+                )
+                await self.send_to_dpc(
+                    [0],
+                    FaultToleranceDPCRecoverReqInput(
+                        target_dp_ranks=sorted(removed),
+                        membership_epoch=epoch,
+                        previous_active_mask=previous,
+                    ),
+                )
+                while True:
+                    if st.has_incident() or self._recovery_exited_ranks:
+                        raise RuntimeError(
+                            "membership fault invalidated NPU preparation"
+                        )
+                    ready = await self._send_command_collect(
+                        command="recover_poll",
+                        target_ranks=survivors,
+                        timeout_sec=timeout,
+                        membership_epoch=epoch,
+                    )
+                    if ready == set(survivors):
+                        break
+                    await asyncio.sleep(0.05)
+                if st.has_incident() or self._recovery_exited_ranks:
+                    raise RuntimeError(
+                        "membership fault invalidated ready NPU candidate"
+                    )
+        except BaseException as exc:
+            # 此时还没有替换服务对象，只停止本轮新成员。
+            # 存活成员若又故障，保留故障状态，交给原有缩容流程处理。
+            async def cleanup():
+                await self.send_to_dpc(
+                    [0],
+                    FaultToleranceDPCRecoverReqInput(
+                        target_dp_ranks=sorted(removed),
+                        membership_epoch=epoch,
+                        previous_active_mask=previous,
+                        cancel=True,
+                    ),
+                )
+                await self._send_command_collect(
+                    command="recover_abort",
+                    target_ranks=survivors,
+                    timeout_sec=min(timeout, 5),
+                    membership_epoch=epoch,
+                )
+
+            try:
+                await asyncio.shield(cleanup())
+            except Exception:
+                logger.exception("NPU FT candidate cleanup incomplete epoch=%s", epoch)
+            finally:
+                self._recovering_epoch = None
+                self._recovering_phase = None
+                st.ft_operation_in_progress = False
+                if not st.has_incident():
+                    st.cluster_paused = False
+            logger.warning(
+                "NPU FT prepare aborted epoch=%s elapsed=%.3f reason=%s",
+                epoch,
+                time.monotonic() - started,
+                exc,
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return (408 if isinstance(exc, TimeoutError) else 503), ft_failure(
+                f"recover_prepare_failed: {exc}"
+            )
+        prepared = time.monotonic()
+        self._recovering_phase = "switch"
+        logger.info(
+            "NPU FT switch started epoch=%s prepare_sec=%.3f; admission closed",
+            epoch,
+            prepared - started,
+        )
         await self._send_command_collect(
             command="recover_pause",
             target_ranks=survivors,
             timeout_sec=timeout,
-            membership_epoch=st.membership_epoch,
+            membership_epoch=epoch,
         )
-        # Start PG construction on survivors before the DPC starts replacements.
-        prepare = asyncio.create_task(
-            self._send_command_collect(
-                command="recover_prepare",
-                target_ranks=survivors,
-                timeout_sec=timeout,
-                active_global_rank_mask=[True] * st.global_rank_count,
-                previous_active_mask=previous,
-                membership_epoch=st.membership_epoch,
-            )
+        await self._send_command_collect(
+            command="recover_install",
+            target_ranks=survivors,
+            timeout_sec=timeout,
+            membership_epoch=epoch,
         )
-        try:
-            await self.send_to_dpc(
-                [0],
-                FaultToleranceDPCRecoverReqInput(
-                    target_dp_ranks=sorted(removed),
-                    membership_epoch=st.membership_epoch,
-                    previous_active_mask=previous,
-                ),
-            )
-            await prepare
-        finally:
-            if not prepare.done():
-                prepare.cancel()
-                await asyncio.gather(prepare, return_exceptions=True)
         await self._send_command_collect(
             command="recover_validate",
             target_ranks=list(range(st.dp_size)),
@@ -307,9 +357,21 @@ class FaultToleranceManager:
             raise RuntimeError("scheduler exited during NPU recovery commit")
         self._process_event_floor_epoch = st.membership_epoch
         self._recovering_epoch = None
-        return 200, st.finish_recover(ranks)
+        self._recovering_phase = None
+        finished = time.monotonic()
+        timings = {
+            "prepare_sec": prepared - started,
+            "switch_sec": finished - prepared,
+            "total_sec": finished - started,
+        }
+        logger.info("NPU FT recovery committed epoch=%s timings=%s", epoch, timings)
+        body = st.finish_recover(ranks)
+        body["recovery_timings"] = timings
+        return 200, body
 
     def should_reject_admission(self) -> bool:
+        if self._recovering_phase == "prepare" and not self.state.has_incident():
+            return not any(self._route_dp_mask)
         return self.state.should_reject_admission(self._route_dp_mask)
 
     def _route_dp_update(
@@ -382,7 +444,10 @@ class FaultToleranceManager:
             return None
         if not ranks.active and epoch is not None and epoch == self._recovering_epoch:
             self._recovery_exited_ranks.update(ranks.ranks)
+        paused_before = self.state.cluster_paused
         self.state.observe_process_active_ranks(ranks.ranks, active=ranks.active)
+        if not ranks.active and not self.state.has_incident():
+            self.state.cluster_paused = paused_before
         if not ranks.active and self.state.has_incident() and self.on_incident:
             self.on_incident("NPU scheduler process exited")
         self._finish_shutdown_if_ready()
@@ -525,8 +590,8 @@ class FaultToleranceManager:
             membership_epoch=membership_epoch,
             previous_active_mask=previous_active_mask,
         )
-        await self.send_to_scheduler(req)
         try:
+            await self.send_to_scheduler(req)
             await asyncio.wait_for(pending.future, timeout=timeout_sec)
         finally:
             self._pending_commands.pop(request_id, None)
@@ -534,6 +599,10 @@ class FaultToleranceManager:
             raise RuntimeError(
                 f"fault tolerance command {command} failed: {pending.failed}"
             )
+        if command == "recover_poll":
+            return {
+                rank for rank, message in pending.messages.items() if message == "ready"
+            }
         if command == "recover_check_idle":
             return {
                 rank for rank, message in pending.messages.items() if message == "idle"

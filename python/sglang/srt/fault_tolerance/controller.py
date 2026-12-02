@@ -83,6 +83,8 @@ class FaultToleranceState:
         self.cluster_paused = False
         # Assigned by the FT manager, never independently by joining workers.
         self.membership_epoch = 0
+        # 准备尝试会提前消耗轮次；请求记录只能使用已提交的成员版本。
+        self.serving_membership_epoch = 0
 
     def global_ranks_for_dp(self, dp_rank: int) -> range:
         # FT keeps this mapping local until the upstream topology helper is stable.
@@ -193,6 +195,7 @@ class FaultToleranceState:
         self.unhealthy_dp_ranks.clear()
         self.ft_operation_in_progress = False
         self.cluster_paused = False
+        self.serving_membership_epoch = self.membership_epoch
         body = self._success("fault_tolerance_scale_down_committed")
         body["removed_ranks"] = removed
         return body
@@ -208,6 +211,7 @@ class FaultToleranceState:
         self.unhealthy_dp_ranks.clear()
         self.ft_operation_in_progress = False
         self.cluster_paused = False
+        self.serving_membership_epoch = self.membership_epoch
         body = self._success("fault_tolerance_recover_committed")
         body["recovered_ranks"] = restored
         body["membership_epoch"] = self.membership_epoch

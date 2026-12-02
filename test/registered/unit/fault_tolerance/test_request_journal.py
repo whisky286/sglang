@@ -159,7 +159,7 @@ class TestRequestJournal(CustomTestCase):
         journal = RequestJournal()
         worker = SimpleNamespace(
             request_journal=journal,
-            fault_tolerance=SimpleNamespace(state=SimpleNamespace(membership_epoch=8)),
+            fault_tolerance=SimpleNamespace(state=SimpleNamespace(membership_epoch=9, serving_membership_epoch=8)),
             _dispatch_to_scheduler=Mock(),
         )
         original = payload()

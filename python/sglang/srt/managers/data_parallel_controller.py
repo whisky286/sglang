@@ -227,6 +227,7 @@ class DataParallelController:
         self.scheduler_process_global_ranks: List[int] = []
         self._scheduler_launch_specs = {}
         self._npu_recovery_readers = {}
+        self._npu_recovery_process_epochs = {}
         self._watchdog_event_epoch = 0
         self.workers: List[Optional[zmq.Socket]] = [None] * self.max_dp_size
         self.status: List[bool] = list(self.dp_active)
@@ -320,10 +321,23 @@ class DataParallelController:
             raise ValueError("NPU recovery was not enabled at launch")
         targets = set(obj.target_dp_ranks)
         indices = [
-            i for i, rank in enumerate(self.scheduler_process_dp_ranks) if rank in targets
+            i
+            for i, rank in enumerate(self.scheduler_process_dp_ranks)
+            if rank in targets
         ]
         if {self.scheduler_process_dp_ranks[i] for i in indices} != targets:
             raise ValueError("recovery contains a rank not owned by this DPC")
+        if obj.cancel:
+            for index in indices:
+                rank = self.scheduler_process_global_ranks[index]
+                if self._npu_recovery_process_epochs.get(rank) != obj.membership_epoch:
+                    continue
+                if self.scheduler_procs[index].is_alive():
+                    self.scheduler_procs[index].kill()
+                pending = self._npu_recovery_readers.pop(rank, None)
+                if pending is not None:
+                    pending[0].close()
+            return
         if any(self.scheduler_procs[i].is_alive() for i in indices):
             raise ValueError("cannot replace a live scheduler")
         # The watchdog keeps per-index exit markers. Restart it after replacing
@@ -348,11 +362,21 @@ class DataParallelController:
             )
             reader, writer = mp.Pipe(duplex=False)
             args[0], args[9] = replacement_args, writer
-            process = mp.Process(target=self.run_scheduler_process_func, args=tuple(args))
-            with numa_utils.configure_subprocess(replacement_args, args[2]):
-                process.start()
+            process = mp.Process(
+                target=self.run_scheduler_process_func, args=tuple(args)
+            )
+            try:
+                with numa_utils.configure_subprocess(replacement_args, args[2]):
+                    process.start()
+            except Exception as exc:
+                writer.close()
+                reader.close()
+                self._npu_recovery_process_epochs[rank] = obj.membership_epoch
+                self._npu_recovery_startup_failed(rank, str(exc))
+                continue
             writer.close()
             self.scheduler_procs[index] = process
+            self._npu_recovery_process_epochs[rank] = obj.membership_epoch
             self._npu_recovery_readers[rank] = (
                 reader,
                 time.monotonic() + self.server_args.fault_tolerance_timeout,
@@ -378,12 +402,16 @@ class DataParallelController:
         for rank, (reader, deadline) in list(self._npu_recovery_readers.items()):
             if reader.poll():
                 try:
-                    info = reader.recv()
+                    try:
+                        info = reader.recv()
+                    except (EOFError, OSError) as exc:
+                        info = {"status": "failed", "error": str(exc)}
                 finally:
                     reader.close()
                     del self._npu_recovery_readers[rank]
                 if info.get("status") != "ready":
-                    raise RuntimeError(f"NPU replacement failed to initialize: {info}")
+                    self._npu_recovery_startup_failed(rank, info)
+                    continue
                 sock_send(
                     self.send_to_tokenizer,
                     ProcessActiveRanksOutput(
@@ -393,7 +421,24 @@ class DataParallelController:
                     ),
                 )
             elif time.monotonic() >= deadline:
-                raise TimeoutError(f"NPU replacement scheduler {rank} startup timed out")
+                reader.close()
+                del self._npu_recovery_readers[rank]
+                self._npu_recovery_startup_failed(rank, "startup timed out")
+
+    def _npu_recovery_startup_failed(self, rank, reason):
+        logger.error("NPU replacement rank=%s failed: %s", rank, reason)
+        index = self.scheduler_process_global_ranks.index(rank)
+        if self.scheduler_procs[index].is_alive():
+            self.scheduler_procs[index].kill()
+        sock_send(
+            self.send_to_tokenizer,
+            ProcessActiveRanksOutput(
+                ranks=[rank],
+                active=False,
+                membership_epoch=self._npu_recovery_process_epochs[rank],
+            ),
+        )
+
 
     def _handle_scheduler_process_exit(self, index, proc, name):
         dp_rank = self.scheduler_process_dp_ranks[index]
@@ -765,7 +810,7 @@ class DataParallelController:
 
     def _receive_ports_as_client(self, endpoint: str, node_rank: int) -> List[int]:
         """Receive worker ports from the server node."""
-        logger.debug(f"Connecting to node 0 to receive worker ports")
+        logger.debug("Connecting to node 0 to receive worker ports")
 
         req_socket = get_zmq_socket(self.context, zmq.REQ, endpoint, False)
         req_socket.setsockopt(zmq.RCVTIMEO, 600 * 1000)  # 10 minute timeout

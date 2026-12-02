@@ -218,9 +218,12 @@ ft_log_events() {
   # requests. The polling delay (<=50 ms, plus scheduling) is documented.
   tail -n "+$((offset + 1))" -f --sleep-interval=0.05 "$file" |
     awk -v clock_file="${FT_CLOCK_FILE:-/proc/uptime}" '
-      /NPU FT recovery drain started|NPU FT recovery drain complete|NPU FT recovery drain stopped/ {
+      /NPU FT recovery drain started|NPU FT recovery drain complete|NPU FT recovery drain stopped|NPU FT prepare started|NPU FT switch started|NPU FT recovery committed/ {
         getline clock < clock_file; close(clock_file); split(clock,t," ")
-        if (/drain started/) event="drain_started"
+        if (/NPU FT prepare started/) event="prepare_started"
+        else if (/NPU FT switch started/) event="switch_started"
+        else if (/NPU FT recovery committed/) event="recovery_committed"
+        else if (/drain started/) event="drain_started"
         else if (/drain complete/) event="drain_completed"
         else event="drain_stopped"
         printf "{\"event\":\"%s\",\"at\":%s,\"pending_requests\":%s}\n", \

@@ -10,11 +10,12 @@ usage() {
   cat <<'EOF'
 Usage: bash test/manual/ep/run_npu_ft_bench.sh MODE [options]
 Modes:
+  parallel  持续负载下补卡，记录准备重叠、请求终态和切换时间
   cycle     One fault -> wait for dead/unhealthy -> shrink -> rejoin check
   recovery  Paired whole-server restart / fault-scale-down comparison
   capacity  Staircase load at four-before / three / four-rejoined
   drain     Paired long stream without / with rejoin; separate drain timeout
-  all       Run recovery, capacity, drain in that order
+  all       Run recovery, capacity, parallel in that order
 Options:
   --rounds N        independent repetitions (default 1; use 5 for formal runs)
   --output DIR      new output directory (must not exist)
@@ -24,6 +25,8 @@ Options:
   --min-samples N   desired normal samples per capacity point (default 200)
 Environment:
   MODEL_PATH        default /mnt/share/weights/DeepSeek-V2-Lite-Chat
+  FT_SERVING_SOURCE  可选，实际加载的仓库目录；用于同负载串行基线对比
+  FT_EXPECT_PARALLEL 默认1，旧串行基线设0以保留不重叠结果
   FT_PORT           default 31000 (must be unused; existing servers untouched)
   FT_LOAD_RATE      common request rate for recovery arms (default 0.2)
   FT_FAULT_TOKENS   trigger on this many output tokens (default 1)
@@ -53,8 +56,9 @@ while [ "$#" -gt 0 ]; do
     *) ft_fail "unknown option: $1"; exit 2 ;;
   esac
 done
-case "$MODE" in help|-h|--help) usage; exit 0 ;; cycle|recovery|capacity|drain|all) ;; *) usage; exit 2 ;; esac
+case "$MODE" in help|-h|--help) usage; exit 0 ;; parallel|cycle|recovery|capacity|drain|all) ;; *) usage; exit 2 ;; esac
 
+SERVING_SOURCE=${FT_SERVING_SOURCE:-$REPO_DIR}
 MODEL_PATH=${MODEL_PATH:-/mnt/share/weights/DeepSeek-V2-Lite-Chat}
 FT_PORT=${FT_PORT:-31000}; BASE_URL="http://127.0.0.1:$FT_PORT"
 FAULT_RANK=1; FAULT_AFTER_TOKENS=${FT_FAULT_TOKENS:-1}; DRAIN_AFTER_TOKENS=${FT_DRAIN_TOKENS:-256}
@@ -89,8 +93,10 @@ OUTPUT=${OUTPUT:-artifacts/npu_ft/bench-$(date +%Y%m%d-%H%M%S)-$$}
 mkdir "$OUTPUT"
 OUTPUT=$(cd "$OUTPUT" && pwd)
 INPUT_IDS="$OUTPUT/input-ids.json"
-git rev-parse HEAD > "$OUTPUT/commit.txt"
-git diff HEAD > "$OUTPUT/working-tree.diff"
+git -C "$REPO_DIR" rev-parse HEAD > "$OUTPUT/driver-commit.txt"
+git -C "$REPO_DIR" diff HEAD > "$OUTPUT/driver-working-tree.diff"
+git -C "$SERVING_SOURCE" rev-parse HEAD > "$OUTPUT/commit.txt"
+git -C "$SERVING_SOURCE" diff HEAD > "$OUTPUT/working-tree.diff"
 python -m pip freeze > "$OUTPUT/requirements.txt" 2>&1
 uname -a > "$OUTPUT/system.txt"
 if command -v npu-smi >/dev/null; then npu-smi info > "$OUTPUT/npu-smi.txt" 2>&1 || true; fi
@@ -198,11 +204,11 @@ server_start() {
     --max-total-tokens "$MAX_TOTAL" --context-length 2048 --watchdog-timeout 300
     --nnodes 1 --node-rank 0 --trust-remote-code --host 127.0.0.1 --port "$FT_PORT")
   printf '%q ' env DEEP_USE_MODE=ops SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0 \
-    SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=0 "PYTHONPATH=$REPO_DIR/python${PYTHONPATH:+:$PYTHONPATH}" \
+    SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=0 "PYTHONPATH=$SERVING_SOURCE/python${PYTHONPATH:+:$PYTHONPATH}" \
     "${launch[@]}" > "$SERVER_DIR/launch-command.txt"
   printf '\n' >> "$SERVER_DIR/launch-command.txt"
   env DEEP_USE_MODE=ops SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0 SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=0 \
-    "PYTHONPATH=$REPO_DIR/python${PYTHONPATH:+:$PYTHONPATH}" "${launch[@]}" > "$SERVER_DIR/server.log" 2>&1 &
+    "PYTHONPATH=$SERVING_SOURCE/python${PYTHONPATH:+:$PYTHONPATH}" "${launch[@]}" > "$SERVER_DIR/server.log" 2>&1 &
   SERVER_PID=$!
   SERVER_TICKS=$(ft_start_ticks "$SERVER_PID")
   printf '%s\n' "$SERVER_PID" > "$SERVER_DIR/server.pid"
@@ -450,14 +456,57 @@ drain_arm() {
   server_stop
 }
 
+parallel_capacity() {
+  local start end prepare switch committed
+  new_case "parallel-$1"; server_start server
+  ft_generation warmup 0
+  ft_inject_fault "$CASE_DIR/fault-stream"
+  ft_apply scale_down scale-down; ft_wait_status three; ft_finish_fault_stream
+  ft_generation survivor 0
+  ft_request "$CASE_DIR/long" 1536 0 "$(ft_now)" 900 & TRIGGER_JOB=$!
+  ft_track_job "$TRIGGER_JOB"
+  ft_wait_progress "$CASE_DIR/long" "$DRAIN_AFTER_TOKENS"
+  start=$(ft_now)
+  end=$(awk -v s="$start" -v w="$WINDOW" 'BEGIN{print s+w}')
+  start_load "$CASE_DIR/load" "$LOAD_RATE" "$start" "$end"
+  admission_probes "$CASE_DIR/admission" & PROBE_JOB=$!
+  ft_track_job "$PROBE_JOB"
+  ft_recover
+  end=$(ft_now)
+  printf '%s\n' "$end" > "$CASE_DIR/load/end"
+  touch "$CASE_DIR/admission/stop"; wait "$PROBE_JOB"; PROBE_JOB=
+  finish_load
+  wait "$TRIGGER_JOB"; TRIGGER_JOB=
+  jq -e '.outcome=="normal"' "$CASE_DIR/long/result.json" >/dev/null
+  window_summary "$CASE_DIR/load" "$start" "$end"
+  prepare=$(jq -s '[.[]|select(.event=="prepare_started")|.at]|min' "$CASE_DIR/recovery-log-events.jsonl")
+  switch=$(jq -s '[.[]|select(.event=="switch_started")|.at]|min' "$CASE_DIR/recovery-log-events.jsonl")
+  committed=$(jq -s '[.[]|select(.event=="recovery_committed")|.at]|min' "$CASE_DIR/recovery-log-events.jsonl")
+  jq -s . "$CASE_DIR"/admission/*/result.json > "$CASE_DIR/admission.json"
+  jq -n -L "$SCRIPT_DIR" --argjson prepare "$prepare" --argjson switch "$switch" --argjson committed "$committed" \
+    --slurpfile load "$CASE_DIR/load/requests.json" --slurpfile probes "$CASE_DIR/admission.json" \
+    --slurpfile long "$CASE_DIR/long/result.json" --slurpfile recover "$CASE_DIR/recover.json" \
+    --slurpfile load_summary "$CASE_DIR/load/summary.json" --slurpfile events "$CASE_DIR/events.jsonl" '
+    include "npu_parallel_recovery_metrics";
+    parallel_summary($prepare;$switch;$committed;$load[0];$probes[0];$long[0];$recover[0]) +
+    {load_window:$load_summary[0],control_elapsed:(([$events[]|select(.event=="recover_returned")|.at]|first)-([$events[]|select(.event=="recover_started")|.at]|first))}' > "$CASE_DIR/summary.json"
+  # 旧串行基线也用相同负载采集；只有候选实现要求重叠判据成立。
+  if [ "${FT_EXPECT_PARALLEL:-1}" = 1 ]; then
+    jq -e '.overlap_pass and .long_spans_switch' "$CASE_DIR/summary.json" >/dev/null || \
+      { ft_fail "重叠或跨切换请求证据不足，保留全部原始结果"; return 1; }
+  fi
+  server_stop
+}
+
 for round in $(seq 1 "$ROUNDS"); do
-  case "$MODE" in cycle) cycle "$round" ;; esac
+  case "$MODE" in parallel) parallel_capacity "$round" ;; cycle) cycle "$round" ;; esac
   if [ "$MODE" = recovery ] || [ "$MODE" = all ]; then
     if [ "$((round % 2))" -eq 1 ]; then arms=(restart shrink); else arms=(shrink restart); fi
     for arm in "${arms[@]}"; do recovery_arm "$round" "$arm"; done
   fi
   if [ "$MODE" = capacity ] || [ "$MODE" = all ]; then capacity "$round"; fi
-  if [ "$MODE" = drain ] || [ "$MODE" = all ]; then
+  if [ "$MODE" = all ]; then parallel_capacity "$round"; fi
+  if [ "$MODE" = drain ]; then
     if [ "$((round % 2))" -eq 1 ]; then arms=(baseline recover); else arms=(recover baseline); fi
     for arm in "${arms[@]}"; do drain_arm "$round" "$arm"; done
     drain_arm "$round" timeout

@@ -9,14 +9,21 @@ by this module; the FT manager commits it after every scheduler's health ACK.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
+import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 import torch
 import torch.distributed as dist
+
 from sglang.srt.fault_tolerance.recovery import RankRecoveryPlan
+
+logger = logging.getLogger(__name__)
 
 
 def recovery_config_error(args) -> str | None:
@@ -36,6 +43,8 @@ def recovery_config_error(args) -> str | None:
         "requires_eager": getattr(args, "disable_cuda_graph", False)
         and not getattr(args, "enable_piecewise_cuda_graph", False)
         and not getattr(args, "enable_prefill_cuda_graph", False),
+        "requires_atomic_eplb": getattr(args, "eplb_rebalance_layers_per_chunk", None)
+        is None,
         "requires_no_overlap": getattr(args, "disable_overlap_schedule", False),
         "requires_deepep_low_latency": getattr(args, "moe_a2a_backend", None)
         == "deepep"
@@ -87,10 +96,12 @@ class RecoveryGroups:
     timeout_sec: float
     groups: dict = field(default_factory=dict)
     retired: list = field(default_factory=list)
+    cancelled: threading.Event = field(default_factory=threading.Event)
 
     def group(self, role: str, ranks, backend: str):
-        from sglang.srt.utils import init_custom_process_group
         from torch.distributed.distributed_c10d import GroupMember, _world
+
+        from sglang.srt.utils import init_custom_process_group
 
         ranks = tuple(ranks)
         if self.rank not in ranks:
@@ -181,11 +192,6 @@ def joiner_metadata(args, model_config, rank):
 
 
 def prepare_survivor(scheduler, request):
-    global _groups
-    from sglang.srt.distributed import parallel_state as ps
-    from sglang.srt.distributed.device_communicators.npu_communicator import (
-        NpuCommunicator,
-    )
     from sglang.srt.eplb.expert_location import (
         ExpertLocationMetadata,
         get_global_expert_location_metadata,
@@ -223,9 +229,16 @@ def prepare_survivor(scheduler, request):
         moe_ep_rank=runner.ps.moe_ep_rank,
     )
     context = RecoveryGroups(comm.store, plan, comm.original_rank, comm.timeout_sec)
-    if _groups is not None:
-        context.retired.append(_groups)
-    _groups = context
+    previous = getattr(scheduler, "_ft_candidate", None)
+    if previous is not None:
+        if (
+            not getattr(scheduler, "_ft_candidate_aborted", False)
+            or not scheduler._ft_candidate_cleanup_done.is_set()
+        ):
+            raise ValueError("previous NPU preparation is still owned")
+        context.retired.append(previous)
+    scheduler._ft_candidate_aborted = False
+    scheduler._ft_prepare_error = None
     if comm.original_rank == min(comm.active_original_ranks):
         comm.store.set(
             f"{plan.store_prefix}/snapshot",
@@ -237,8 +250,126 @@ def prepare_survivor(scheduler, request):
                 }
             ),
         )
-    # A fresh process constructs these same role/rank keys through the normal
-    # GroupCoordinator initializer. Singleton attention/PP groups never changed.
+    scheduler._ft_candidate = context
+    scheduler._ft_candidate_metadata = candidate
+    scheduler._ft_candidate_source_map = old.physical_to_logical_map_cpu.clone()
+    scheduler._ft_candidate_future = future = Future()
+    runner._npu_ft_preparing = True
+
+    def construct():
+        try:
+            # 这里只创建候选组，不执行设备通信、不查询 HCCL 域名、不建 MC2
+            # buffer，也不替换默认组。存活成员继续使用当前设备流和通信对象。
+            # 后端构造是否会占用设备执行时间，仍需在目标 NPU 上测量。
+            torch.npu.set_device(runner.ps.gpu_id)
+            context.group("default", plan.active_original_ranks, "hccl")
+            for role in ("world", "tp", "moe_ep"):
+                context.group(role, plan.active_original_ranks, "hccl")
+                context.group(role, plan.active_original_ranks, "gloo")
+            for rank in plan.recovering_ranks:
+                key = f"{plan.store_prefix}/loaded/{rank}"
+                deadline = time.monotonic() + context.timeout_sec
+                while not context.store.check([key]):
+                    if context.cancelled.wait(0.05):
+                        raise RuntimeError("NPU preparation cancelled")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("NPU joiner load timed out")
+            future.set_result(None)
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=construct, name="NpuFTPrepare", daemon=True).start()
+
+
+def poll_survivor(scheduler, request):
+    context = scheduler._ft_candidate
+    if (
+        context.plan.membership_epoch != request.membership_epoch
+        or scheduler._ft_candidate_aborted
+    ):
+        raise ValueError("stale or aborted NPU prepare poll")
+    future = scheduler._ft_candidate_future
+    if not future.done():
+        return "preparing"
+    future.result()
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    if not torch.equal(
+        get_global_expert_location_metadata().physical_to_logical_map_cpu,
+        scheduler._ft_candidate_source_map,
+    ):
+        raise ValueError("expert mapping changed during NPU preparation")
+    # 每个存活成员都要核对与主成员相同的专家快照。
+    snapshot = context.snapshot()
+    if (
+        snapshot["physical_to_logical_map"]
+        != scheduler._ft_candidate_source_map.tolist()
+    ):
+        raise ValueError("survivor expert snapshots disagree")
+    return "ready"
+
+
+def abort_survivor(scheduler, request):
+    attempted = getattr(scheduler, "_ft_attempt_epoch", 0)
+    if request.membership_epoch < attempted:
+        raise ValueError("stale NPU prepare abort")
+    scheduler._ft_attempt_epoch = request.membership_epoch
+    scheduler._ft_pending_prepare = None
+    context = getattr(scheduler, "_ft_candidate", None)
+    if context is None or context.plan.membership_epoch != request.membership_epoch:
+        scheduler._ft_candidate_aborted = True
+        return
+    if scheduler._ft_candidate_aborted:
+        return
+    scheduler.tp_worker.model_runner._npu_ft_preparing = False
+    scheduler._ft_candidate_aborted = True
+    context.cancelled.set()
+    done = scheduler._ft_candidate_cleanup_done = threading.Event()
+
+    def cleanup():
+        try:
+            try:
+                scheduler._ft_candidate_future.result()
+            except BaseException:
+                pass
+            # 候选组没有安装或执行设备通信。先等构造线程退出，再单独销毁；
+            # 不销毁当前服务组，也不强制取消尚未返回的 C++ 构造函数。
+            for group in reversed(list(context.groups.values())):
+                dist.destroy_process_group(group)
+            context.groups.clear()
+            scheduler._ft_candidate_metadata = None
+            scheduler._ft_candidate_source_map = None
+            done.set()
+        except Exception:
+            logger.exception(
+                "NPU FT candidate cleanup failed epoch=%s", request.membership_epoch
+            )
+
+    threading.Thread(target=cleanup, name="NpuFTCleanup", daemon=True).start()
+
+
+def install_survivor(scheduler, request):
+    global _groups
+    from sglang.srt.distributed import parallel_state as ps
+    from sglang.srt.distributed.device_communicators.npu_communicator import (
+        NpuCommunicator,
+    )
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    if poll_survivor(scheduler, request) != "ready":
+        raise ValueError("NPU candidate is not ready")
+    context = scheduler._ft_candidate
+    plan = context.plan
+    old = get_global_expert_location_metadata()
+    if not torch.equal(
+        old.physical_to_logical_map_cpu, scheduler._ft_candidate_source_map
+    ):
+        raise ValueError("expert mapping changed during NPU preparation")
+    candidate = scheduler._ft_candidate_metadata
+    runner = scheduler.tp_worker.model_runner
+    if _groups is not None:
+        context.retired.append(_groups)
+    _groups = context
     context.install_default()
     for role, coordinator in (
         ("world", ps.get_world_group()),
@@ -259,10 +390,101 @@ def prepare_survivor(scheduler, request):
     from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
 
     DeepEPBuffer.retire_for_npu_recovery(runner.model, context.retired)
-    for rank in plan.recovering_ranks:
-        comm.store.wait(
-            [f"{plan.store_prefix}/loaded/{rank}"], timedelta(seconds=comm.timeout_sec)
+
+    scheduler._ft_candidate = None
+
+
+def pause_at_execution_boundary(scheduler):
+    """选择下一批前交换恢复轮次；空闲成员也参加，确保同时准备和暂停。"""
+    from sglang.srt.fault_tolerance.npu_communication import (
+        all_gather_into_tensor_with_timeout,
+        get_npu_ft_communication,
+    )
+
+    if scheduler._engine_paused or not scheduler.server_args.enable_npu_ft_recovery:
+        return
+    comm = get_npu_ft_communication()
+    pending = getattr(scheduler, "_ft_pending_pause", None)
+    prepare = getattr(scheduler, "_ft_pending_prepare", None)
+    local = torch.tensor(
+        [
+            prepare.membership_epoch if prepare else 0,
+            pending.membership_epoch if pending else 0,
+        ],
+        dtype=torch.int64,
+    )
+    epochs = torch.empty(len(comm.active_original_ranks), 2, dtype=torch.int64)
+    all_gather_into_tensor_with_timeout(
+        epochs.flatten(),
+        local,
+        group=comm.mlp_sync_group,
+        timeout_sec=5,
+    )
+    prepare_epoch = int(epochs[:, 0].max())
+    if prepare_epoch:
+        from sglang.srt.managers.io_struct import FaultToleranceCommandReqInput
+
+        request = prepare or FaultToleranceCommandReqInput(
+            request_id="boundary",
+            command="recover_prepare",
+            target_ranks=[],
+            membership_epoch=prepare_epoch,
+            previous_active_mask=[
+                rank in comm.active_original_ranks
+                for rank in range(scheduler.server_args.tp_size)
+            ],
+            active_mask=[True] * scheduler.server_args.tp_size,
         )
+        if request.membership_epoch != prepare_epoch:
+            raise ValueError("NPU prepare boundary epochs disagree")
+        if prepare_epoch > getattr(scheduler, "_ft_attempt_epoch", 0):
+            scheduler._ft_attempt_epoch = prepare_epoch
+            scheduler._ft_prepare_error = None
+            try:
+                prepare_survivor(scheduler, request)
+            except Exception as exc:
+                scheduler._ft_prepare_error = str(exc)
+        if prepare is not None:
+            acknowledge_boundary(
+                scheduler, prepare, getattr(scheduler, "_ft_prepare_error", None)
+            )
+            scheduler._ft_pending_prepare = None
+    epoch = int(epochs[:, 1].max())
+    if not epoch:
+        return
+    # 任一成员收到暂停消息后，全员在这一次循环边界暂停。
+    # 尚未收到消息的成员继续读取控制队列，收到后再回 ACK。
+    context = getattr(scheduler, "_ft_candidate", None)
+    if context is None or context.plan.membership_epoch != epoch:
+        raise ValueError("NPU pause does not match the local candidate")
+    scheduler.device_module.synchronize()
+    scheduler._engine_paused = True
+    scheduler._ft_recovery_epoch = epoch
+    scheduler._ft_pause_deadline = time.monotonic() + comm.timeout_sec
+    logger.info(
+        "NPU FT switch boundary epoch=%s rank=%s; requests and KV retained; running=%s waiting=%s",
+        epoch,
+        comm.original_rank,
+        len(getattr(getattr(scheduler, "running_batch", None), "reqs", ())),
+        len(getattr(scheduler, "waiting_queue", ())),
+    )
+    if pending is not None:
+        acknowledge_boundary(scheduler, pending)
+        scheduler._ft_pending_pause = None
+
+
+def acknowledge_boundary(scheduler, request, error=None):
+    from sglang.srt.managers.io_struct import FaultToleranceCommandReqOutput
+
+    scheduler.ipc_channels.send_to_tokenizer.send_output(
+        FaultToleranceCommandReqOutput(
+            request_id=request.request_id,
+            rank=scheduler.ps.dp_rank,
+            success=error is None,
+            message=error or request.command,
+        ),
+        request,
+    )
 
 
 def install_serving_membership(runner, plan):
@@ -296,11 +518,13 @@ def install_serving_membership(runner, plan):
 def mark_joiner_loaded(scheduler):
     if getattr(scheduler.server_args, "_npu_ft_recovery", None) is None:
         return
+    scheduler.tp_worker.model_runner._npu_ft_preparing = True
     install_serving_membership(scheduler.tp_worker.model_runner, _groups.plan)
     if scheduler.max_total_num_tokens != _groups.snapshot()["max_total_tokens"]:
         raise RuntimeError("replacement KV capacity differs from the serving cohort")
     scheduler._engine_paused = True
     scheduler._ft_recovery_epoch = _groups.plan.membership_epoch
+    scheduler._ft_attempt_epoch = _groups.plan.membership_epoch
     scheduler._ft_recovery_validated = False
     _groups.store.set(f"{_groups.plan.store_prefix}/loaded/{_groups.rank}", "1")
 
@@ -325,9 +549,16 @@ def validate_cohort(scheduler, request):
         dist.all_reduce(value, group=coordinator.device_group)
         if value.item() != sum(rank + 1 for rank in comm.active_original_ranks):
             raise RuntimeError("restored HCCL membership check failed")
+    table = scheduler.req_to_token_pool.req_to_token
     with scheduler.forward_stream_ctx:
-        output = runner.run_npu_fault_tolerance_dummy_batch(request.active_mask)
-    runner.synchronize_npu_fault_tolerance_health_gate()
+        saved = table[0, :1].clone()
+        try:
+            table[0, :1].zero_()
+            output = runner.run_npu_fault_tolerance_dummy_batch(request.active_mask)
+            runner.synchronize_npu_fault_tolerance_health_gate()
+        finally:
+            table[0, :1].copy_(saved)
+            runner.synchronize_npu_fault_tolerance_health_gate()
     validate_health_output(output)
     dist.barrier(group=comm.mlp_sync_group)
 

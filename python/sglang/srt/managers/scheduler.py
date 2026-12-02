@@ -1767,6 +1767,12 @@ class Scheduler(
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
+            if self.server_args.enable_npu_ft_recovery:
+                from sglang.srt.fault_tolerance.npu_recovery import (
+                    pause_at_execution_boundary,
+                )
+
+                pause_at_execution_boundary(self)
             self._check_ft_pause_deadline()
             if self._engine_paused:
                 continue
@@ -4689,36 +4695,64 @@ class Scheduler(
                 request_id=request.request_id,
                 rank=self.ps.dp_rank,
                 success=enabled,
-                message=("busy" if busy else "idle") if enabled else "recovery disabled",
+                message=("busy" if busy else "idle")
+                if enabled
+                else "recovery disabled",
             )
         from sglang.srt.fault_tolerance.npu_communication import (
             get_npu_ft_communication,
         )
         from sglang.srt.fault_tolerance.npu_recovery import (
-            prepare_survivor,
+            abort_survivor,
+            install_survivor,
+            poll_survivor,
             validate_cohort,
         )
 
         try:
             if not self.server_args.enable_npu_ft_recovery:
                 raise ValueError("NPU recovery was not enabled at launch")
+            if request.membership_epoch < get_npu_ft_communication().generation:
+                raise ValueError("stale NPU recovery command")
             if request.command == "recover_pause":
                 if request.membership_epoch <= get_npu_ft_communication().generation:
                     raise ValueError("stale NPU recovery pause")
-                self._engine_paused = True
-                self._ft_pause_deadline = (
-                    time.monotonic() + self.server_args.fault_tolerance_timeout
-                )
-                self.device_module.synchronize()
-                if not self._ft_discard_inflight_window("explicit NPU rank recovery"):
-                    raise RuntimeError("could not discard the in-flight request window")
-                self.device_module.synchronize()
+                if self._engine_paused:
+                    if request.membership_epoch != getattr(
+                        self, "_ft_recovery_epoch", None
+                    ):
+                        raise ValueError("NPU pause epoch mismatch")
+                else:
+                    self._ft_pending_pause = request
+                    return None
             elif request.command == "recover_prepare":
-                if not self._engine_paused:
-                    raise ValueError("NPU recovery requires a paused scheduler")
-                prepare_survivor(self, request)
-                self._ft_recovery_epoch = request.membership_epoch
+                attempted = getattr(self, "_ft_attempt_epoch", 0)
+                if request.membership_epoch < attempted or (
+                    request.membership_epoch == attempted
+                    and getattr(self, "_ft_candidate_aborted", False)
+                ):
+                    raise ValueError("stale or aborted NPU prepare")
+                if request.membership_epoch == attempted:
+                    if getattr(self, "_ft_prepare_error", None):
+                        raise ValueError(self._ft_prepare_error)
+                else:
+                    self._ft_pending_prepare = request
+                    return None
                 self._ft_recovery_validated = False
+            elif request.command == "recover_poll":
+                return FaultToleranceCommandReqOutput(
+                    request_id=request.request_id,
+                    rank=self.ps.dp_rank,
+                    success=True,
+                    message=poll_survivor(self, request),
+                )
+            elif request.command == "recover_abort":
+                abort_survivor(self, request)
+            elif request.command == "recover_install":
+                if not self._engine_paused:
+                    raise ValueError("NPU install requires a paused scheduler")
+                install_survivor(self, request)
+                self._ft_recovery_epoch = request.membership_epoch
             elif request.command == "recover_validate":
                 if not self._engine_paused or request.membership_epoch != getattr(
                     self, "_ft_recovery_epoch", None
@@ -4731,11 +4765,19 @@ class Scheduler(
                     not getattr(self, "_ft_recovery_validated", False)
                     or request.membership_epoch != self._ft_recovery_epoch
                 ):
-                    raise ValueError("NPU commit requires a successful cohort health check")
-                self.server_args.override("npu_ft.recover_committed", _npu_ft_recovery=None)
+                    raise ValueError(
+                        "NPU commit requires a successful cohort health check"
+                    )
+                self.server_args.override(
+                    "npu_ft.recover_committed", _npu_ft_recovery=None
+                )
                 self._engine_paused = False
                 self._ft_pause_deadline = None
                 self._ft_recovery_validated = False
+                runner = self.tp_worker.model_runner
+                runner._npu_ft_preparing = False
+                if runner.eplb_manager is not None:
+                    runner.eplb_manager.reset_generator()
             else:
                 raise ValueError("unknown NPU recovery command")
             return FaultToleranceCommandReqOutput(
@@ -4745,7 +4787,6 @@ class Scheduler(
                 message=request.command,
             )
         except Exception as exc:
-            self._engine_paused = True
             logger.exception("NPU recovery command failed")
             return FaultToleranceCommandReqOutput(
                 request_id=request.request_id,

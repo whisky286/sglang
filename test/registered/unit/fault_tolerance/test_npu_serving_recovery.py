@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import torch
+
 from sglang.srt.fault_tolerance.manager import FaultToleranceManager
 from sglang.srt.fault_tolerance.npu_recovery import (
     RecoveryGroups,
@@ -89,6 +90,7 @@ def make_manager():
     manager.state.expected_dp_mask = [True, True, False, True]
     manager.state.process_alive_global_rank_mask[2] = False
     manager.state.membership_epoch = 1
+    manager.state.serving_membership_epoch = 1
     manager._route_dp_mask = [True, True, False, True]
     manager._watchdog_leases[0] = (0, (0, 1, 2, 3))
     return manager
@@ -178,9 +180,7 @@ class TestNpuRecoverySeed(CustomTestCase):
             {
                 "get_pp_group": Mock(),
                 "get_world_group": Mock(
-                    return_value=SimpleNamespace(
-                        cpu_group=object(), ranks=[0, 1, 2, 3]
-                    )
+                    return_value=SimpleNamespace(cpu_group=object(), ranks=[0, 1, 2, 3])
                 ),
                 "broadcast_pyobj": broadcast,
                 "set_random_seed": apply_seed,
@@ -219,7 +219,10 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         events = []
 
         async def command(**kwargs):
-            self.assertTrue(manager.should_reject_admission())
+            self.assertEqual(
+                manager.should_reject_admission(),
+                kwargs["command"] not in ("recover_prepare", "recover_poll"),
+            )
             self.assertFalse(manager.state.expected_dp_mask[2])
             events.append(kwargs["command"])
             if kwargs["command"] == "recover_prepare":
@@ -230,6 +233,7 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             if kwargs["command"] in ("recover_validate", "recover_commit"):
                 self.assertEqual(kwargs["target_ranks"], [0, 1, 2, 3])
             self.assertEqual(kwargs["membership_epoch"], 2)
+            return set(kwargs["target_ranks"])
 
         async def publish(mask, timeout):
             self.assertIn("recover_validate", events)
@@ -248,8 +252,10 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertEqual(
             events,
             [
-                "recover_pause",
                 "recover_prepare",
+                "recover_poll",
+                "recover_pause",
+                "recover_install",
                 "recover_validate",
                 "route",
                 "recover_commit",
@@ -268,6 +274,7 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async def command(**kwargs):
             if kwargs["command"] == "recover_validate":
                 raise RuntimeError("dummy forward failed")
+            return set(kwargs["target_ranks"])
 
         manager._send_command_collect = AsyncMock(side_effect=command)
         manager._publish_route_dp_mask = AsyncMock()
@@ -318,6 +325,7 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                         ranks=[2], active=False, membership_epoch=2
                     )
                 )
+            return set(kwargs["target_ranks"])
 
         manager._send_command_collect = AsyncMock(side_effect=command)
         manager._publish_route_dp_mask = AsyncMock()
@@ -498,6 +506,7 @@ class TestNpuRecoveryRuntime(CustomTestCase):
                     )
             for field, value in {
                 "nnodes": 2,
+                "eplb_rebalance_layers_per_chunk": 1,
                 "ep_size": 2,
                 "disable_cuda_graph": False,
                 "disable_overlap_schedule": False,
@@ -548,6 +557,7 @@ class TestNpuRecoveryRuntime(CustomTestCase):
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(enable_npu_ft_recovery=True, override=Mock()),
             ps=SimpleNamespace(dp_rank=0),
+            tp_worker=SimpleNamespace(model_runner=SimpleNamespace(eplb_manager=None)),
             _engine_paused=True,
             _ft_recovery_epoch=2,
             _ft_recovery_validated=False,
@@ -559,15 +569,19 @@ class TestNpuRecoveryRuntime(CustomTestCase):
         ):
             with self.subTest(validated=validated, epoch=epoch):
                 scheduler._ft_recovery_validated = validated
-                response = method(
-                    scheduler,
-                    FaultToleranceCommandReqInput(
-                        request_id="commit",
-                        command="recover_commit",
-                        target_ranks=[0],
-                        membership_epoch=epoch,
-                    ),
-                )
+                with patch(
+                    "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
+                    return_value=SimpleNamespace(generation=0),
+                ):
+                    response = method(
+                        scheduler,
+                        FaultToleranceCommandReqInput(
+                            request_id="commit",
+                            command="recover_commit",
+                            target_ranks=[0],
+                            membership_epoch=epoch,
+                        ),
+                    )
                 self.assertEqual(response.success, success)
                 self.assertEqual(scheduler._engine_paused, not success)
 
@@ -646,6 +660,7 @@ class TestNpuRecoveryRuntime(CustomTestCase):
             },
             _scheduler_watchdog=Mock(),
             _npu_recovery_readers={},
+            _npu_recovery_process_epochs={},
             run_scheduler_process_func=Mock(),
             _handle_scheduler_process_exit=Mock(),
             _report_watchdog_heartbeat=Mock(),

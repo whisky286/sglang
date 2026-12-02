@@ -64,6 +64,67 @@ FAULT_AFTER_TOKENS=1
         )
         return json.loads(result.stdout)
 
+    def test_parallel_metrics_require_new_completed_request_and_token_overlap(self):
+        expression = 'include "npu_parallel_recovery_metrics"; parallel_summary(10;20;22;.load;.probes;.long;{recovery_timings:{prepare_sec:10,switch_sec:2,total_sec:12}})'
+        long = {
+            "sent": 9,
+            "ended": 30,
+            "outcome": "normal",
+            "increments": [{"at": 12, "count": 4}, {"at": 23, "count": 2}],
+        }
+        probe = {"sent": 11, "ended": 13, "duration": 2, "outcome": "normal"}
+        for probes, expected in (
+            ([probe], True),
+            ([], False),
+            ([dict(probe, ended=23)], False),
+            ([dict(probe, outcome="rejected")], False),
+        ):
+            with self.subTest(probes=probes):
+                result = subprocess.run(
+                    ["jq", "-c", "-L", str(BENCH), expression],
+                    input=json.dumps({"load": [], "probes": probes, "long": long}),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                report = json.loads(result.stdout)
+                self.assertEqual(report["overlap_pass"], expected)
+                self.assertEqual(report["output_tokens_during_prepare"], 4)
+                self.assertTrue(report["long_spans_switch"])
+
+
+    def test_parallel_driver_collects_real_phase_and_request_files(self):
+        code = self.driver_functions() + r"""
+new_case() { CASE_DIR="$FIXTURE/case"; mkdir -p "$CASE_DIR"; }
+server_start() { SERVER_DIR="$CASE_DIR/server"; mkdir -p "$SERVER_DIR"; }
+ft_generation() { :; }; ft_inject_fault() { :; }; ft_apply() { :; }
+ft_wait_status() { :; }; ft_finish_fault_stream() { :; }; ft_track_job() { :; }
+ft_request() {
+  mkdir -p "$1"
+  printf '%s' '{"sent":9,"ended":30,"outcome":"normal","increments":[{"at":12,"count":4}]}' > "$1/result.json"
+}
+ft_wait_progress() { while [ ! -f "$1/result.json" ]; do sleep 0.01; done; }
+start_load() { mkdir -p "$CASE_DIR/load"; }; finish_load() { :; }
+admission_probes() {
+  mkdir -p "$1/probe"
+  printf '%s' '{"sent":11,"ended":13,"duration":2,"outcome":"normal"}' > "$1/probe/result.json"
+}
+ft_recover() {
+  printf '%s\n' '{"event":"prepare_started","at":10}' '{"event":"switch_started","at":20}' '{"event":"recovery_committed","at":22}' > "$CASE_DIR/recovery-log-events.jsonl"
+  printf '%s\n' '{"event":"recover_started","at":9}' '{"event":"recover_returned","at":23}' > "$CASE_DIR/events.jsonl"
+  printf '%s' '{"recovery_timings":{"prepare_sec":10,"switch_sec":2,"total_sec":12}}' > "$CASE_DIR/recover.json"
+}
+window_summary() { printf '[]' > "$1/requests.json"; printf '{}' > "$1/summary.json"; }
+server_stop() { touch "$CASE_DIR/stopped"; }
+DRAIN_AFTER_TOKENS=256; LOAD_RATE=0.2; WINDOW=600; FT_EXPECT_PARALLEL=1
+parallel_capacity 1
+"""
+        self.shell(code)
+        report = json.loads((self.path / "case/summary.json").read_text())
+        self.assertTrue(report["overlap_pass"])
+        self.assertEqual(report["control_elapsed"], 14)
+        self.assertTrue((self.path / "case/stopped").exists())
+
     @staticmethod
     def driver_functions():
         source = (BENCH / "run_npu_ft_bench.sh").read_text()

@@ -1527,7 +1527,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             try:
                 tokenized_obj = journal.start(
                     tokenized_obj,
-                    membership_epoch=self.fault_tolerance.state.membership_epoch,
+                    membership_epoch=self.fault_tolerance.state.serving_membership_epoch,
                 )
             except RequestJournalFull as exc:
                 raise fastapi.HTTPException(status_code=503, detail=str(exc)) from exc

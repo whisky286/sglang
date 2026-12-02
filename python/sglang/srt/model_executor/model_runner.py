@@ -1443,7 +1443,9 @@ class ModelRunner:
                 no_copy_to_cpu=no_copy_to_cpu,
             )
 
-        if self.eplb_manager is not None:
+        if self.eplb_manager is not None and not getattr(
+            self, "_npu_ft_preparing", False
+        ):
             self.eplb_manager.on_forward_pass_end()
 
         if dumper.may_enable:
