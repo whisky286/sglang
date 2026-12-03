@@ -71,7 +71,7 @@ def recovery_config_error(args) -> str | None:
             )
         ),
         "requires_single_tokenizer": getattr(args, "tokenizer_worker_num", 1) == 1,
-        # Both routes read the metadata updated at the paused recovery boundary.
+        # 两种路由方式都读取在最终执行边界更新的成员信息。
         # Keep the working dynamic path available when validating recovery.
         "requires_supported_dispatch": getattr(args, "ep_dispatch_algorithm", None)
         in (None, "static", "dynamic"),
