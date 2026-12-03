@@ -116,10 +116,13 @@ FAULT_AFTER_TOKENS=1
         (self.path / "recover.json").write_text('{"membership_epoch":2}')
         logdir = self.path / "server"
         logdir.mkdir()
-        for epoch, ok in ((1, False), (2, True)):
-            with self.subTest(epoch=epoch):
+        for epoch, survivor_paused, ok in (
+            (1, False, False), (2, False, True), (2, True, False)
+        ):
+            with self.subTest(epoch=epoch, survivor_paused=survivor_paused):
                 (logdir / "server.log").write_text(
                     "".join(
+                        f"NPU FT switch boundary started epoch={epoch} rank={r}; scheduler_paused={r == 1 or survivor_paused}\n"
                         f"NPU FT switch boundary completed epoch={epoch} rank={r}; requests and KV retained; scheduler not paused\n"
                         for r in range(4)
                     )

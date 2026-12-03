@@ -263,6 +263,10 @@ ft_recover() {
     local epoch rank
     epoch=$(jq -er '.membership_epoch' "$CASE_DIR/recover.json")
     for rank in 0 1 2 3; do
+      if [ "$rank" != "$FAULT_RANK" ]; then
+        grep -Fq "NPU FT switch boundary started epoch=$epoch rank=$rank; scheduler_paused=False" \
+          "$SERVER_DIR/server.log" || { ft_fail "存活 rank $rank 未在调度开启时进入本轮切换"; return 1; }
+      fi
       grep -Fq "NPU FT switch boundary completed epoch=$epoch rank=$rank; requests and KV retained; scheduler not paused" \
         "$SERVER_DIR/server.log" || { ft_fail "rank $rank 缺少本轮边界内切换完成记录"; return 1; }
     done
