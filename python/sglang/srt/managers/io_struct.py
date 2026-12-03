@@ -1524,14 +1524,11 @@ class FaultToleranceCommandReqInput(BaseReq, kw_only=True):
         "retry",
         "scale_down",
         "recover_check_idle",
-        "recover_pause",
+        "recover_switch",
         "recover_prepare",
         "recover_poll",
         "recover_inspect",
         "recover_abort",
-        "recover_install",
-        "recover_validate",
-        "recover_commit",
     ]
     target_ranks: List[int]
     active_mask: Optional[List[bool]] = None

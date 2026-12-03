@@ -93,6 +93,50 @@ FAULT_AFTER_TOKENS=1
                 self.assertTrue(report["long_spans_switch"])
 
 
+    def test_switch_admission_distinguishes_accept_reject_and_missing_sample(self):
+        expression = 'include "npu_parallel_recovery_metrics"; parallel_summary(10;20;22;[];.;{sent:9,ended:30,outcome:"normal",increments:[]};{})'
+        for probes, expected in (
+            ([], None),
+            ([{"sent": 21, "http": 200}], True),
+            ([{"sent": 21, "http": 503}], False),
+        ):
+            with self.subTest(probes=probes):
+                report = self.jq(expression, probes)
+                self.assertEqual(report["switch_admission_pass"], expected)
+                self.assertEqual(report["switch_admission_observed"], bool(probes))
+
+
+    def test_recover_requires_current_epoch_completion_from_every_member(self):
+        before = [dict(rank=r, pid=100 + r, start_ticks=str(100 + r)) for r in range(4)]
+        after = [
+            dict(x, pid=201, start_ticks="201") if x["rank"] == 1 else x for x in before
+        ]
+        (self.path / "pids-before.json").write_text(json.dumps(before))
+        (self.path / "expected-pids.json").write_text(json.dumps(after))
+        (self.path / "recover.json").write_text('{"membership_epoch":2}')
+        logdir = self.path / "server"
+        logdir.mkdir()
+        for epoch, ok in ((1, False), (2, True)):
+            with self.subTest(epoch=epoch):
+                (logdir / "server.log").write_text(
+                    "".join(
+                        f"NPU FT switch boundary completed epoch={epoch} rank={r}; requests and KV retained; scheduler not paused\n"
+                        for r in range(4)
+                    )
+                )
+                result = self.shell(
+                    r"""
+SERVER_DIR="$FIXTURE/server"
+ft_log_events() { :; }; ft_track_job() { :; }; ft_apply() { :; }; ft_wait_status() { :; }
+ft_schedulers() { cp "$FIXTURE/expected-pids.json" "$1"; }
+ft_generation() { :; }; ft_event() { :; }; ft_stop_job() { wait "$1" || :; }
+ft_recover
+""",
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+
     def test_parallel_driver_collects_real_phase_and_request_files(self):
         code = self.driver_functions() + r"""
 new_case() { CASE_DIR="$FIXTURE/case"; mkdir -p "$CASE_DIR"; }

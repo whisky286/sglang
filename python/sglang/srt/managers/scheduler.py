@@ -1770,12 +1770,6 @@ class Scheduler(
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
-            if self.server_args.enable_npu_ft_recovery:
-                from sglang.srt.fault_tolerance.npu_recovery import (
-                    pause_at_execution_boundary,
-                )
-
-                pause_at_execution_boundary(self)
             self._check_ft_pause_deadline()
             if self._engine_paused:
                 continue
@@ -2023,6 +2017,15 @@ class Scheduler(
         )
 
     def init_dp_attn_adapter(self) -> None:
+        get_epochs = on_boundary = None
+        if self.server_args.enable_npu_ft_recovery:
+            from sglang.srt.fault_tolerance.npu_recovery import (
+                apply_recovery_boundary,
+                recovery_epochs,
+            )
+
+            get_epochs = lambda: recovery_epochs(self)
+            on_boundary = lambda epochs: apply_recovery_boundary(self, epochs)
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
             tp_group=self.tp_group,
             req_to_token_pool=self.req_to_token_pool,
@@ -2035,6 +2038,8 @@ class Scheduler(
             enable_overlap=self.enable_overlap,
             spec_algorithm=self.spec_algorithm,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
+            get_recovery_epochs=get_epochs,
+            on_recovery_boundary=on_boundary,
         )
 
     def init_pool_stats_observer(self) -> None:
@@ -4747,10 +4752,9 @@ class Scheduler(
         )
         from sglang.srt.fault_tolerance.npu_recovery import (
             abort_survivor,
+            complete_recovery_switch,
             inspect_recovery,
-            install_survivor,
             poll_survivor,
-            validate_cohort,
         )
 
         try:
@@ -4764,18 +4768,27 @@ class Scheduler(
                 )
             if request.membership_epoch < get_npu_ft_communication().generation:
                 raise ValueError("stale NPU recovery command")
-            if request.command == "recover_pause":
-                if request.membership_epoch <= get_npu_ft_communication().generation:
-                    raise ValueError("stale NPU recovery pause")
-                if self._engine_paused:
-                    if request.membership_epoch != getattr(
-                        self, "_ft_recovery_epoch", None
+            if request.command == "recover_switch":
+                comm = get_npu_ft_communication()
+                if request.membership_epoch == comm.generation:
+                    if (
+                        getattr(self.server_args, "_npu_ft_recovery", None) is None
+                        and not getattr(self, "_ft_recovery_validated", False)
                     ):
-                        raise ValueError("NPU pause epoch mismatch")
+                        raise ValueError("NPU switch has not passed its health check")
+                elif getattr(self.server_args, "_npu_ft_recovery", None) is not None:
+                    raise ValueError("NPU joiner membership does not match the switch")
                 else:
-                    self._ft_pending_pause = request
+                    if poll_survivor(self, request) != "ready":
+                        raise ValueError("NPU switch requires a ready candidate")
+                    self._ft_pending_switch = request
                     return None
+                # 新成员已安装候选组但仍未接单；在此与存活成员共同验证。
+                if getattr(self.server_args, "_npu_ft_recovery", None) is not None:
+                    complete_recovery_switch(self, request, survivor=False)
             elif request.command == "recover_prepare":
+                if request.membership_epoch <= get_npu_ft_communication().generation:
+                    raise ValueError("stale NPU preparation")
                 attempted = getattr(self, "_ft_attempt_epoch", 0)
                 if request.membership_epoch < attempted or (
                     request.membership_epoch == attempted
@@ -4798,36 +4811,6 @@ class Scheduler(
                 )
             elif request.command == "recover_abort":
                 abort_survivor(self, request)
-            elif request.command == "recover_install":
-                if not self._engine_paused:
-                    raise ValueError("NPU install requires a paused scheduler")
-                install_survivor(self, request)
-                self._ft_recovery_epoch = request.membership_epoch
-            elif request.command == "recover_validate":
-                if not self._engine_paused or request.membership_epoch != getattr(
-                    self, "_ft_recovery_epoch", None
-                ):
-                    raise ValueError("NPU validation must match the prepared epoch")
-                validate_cohort(self, request)
-                self._ft_recovery_validated = True
-            elif request.command == "recover_commit":
-                if (
-                    not getattr(self, "_ft_recovery_validated", False)
-                    or request.membership_epoch != self._ft_recovery_epoch
-                ):
-                    raise ValueError(
-                        "NPU commit requires a successful cohort health check"
-                    )
-                self.server_args.override(
-                    "npu_ft.recover_committed", _npu_ft_recovery=None
-                )
-                self._engine_paused = False
-                self._ft_pause_deadline = None
-                self._ft_recovery_validated = False
-                runner = self.tp_worker.model_runner
-                runner._npu_ft_preparing = False
-                if runner.eplb_manager is not None:
-                    runner.eplb_manager.reset_generator()
             else:
                 raise ValueError("unknown NPU recovery command")
             return FaultToleranceCommandReqOutput(
@@ -5215,13 +5198,6 @@ def run_scheduler_process(
             moe_dp_rank,
             dp_rank,
         )
-
-        if server_args.enable_npu_ft_recovery:
-            from sglang.srt.fault_tolerance.npu_recovery import (
-                synchronize_initial_cohort,
-            )
-
-            synchronize_initial_cohort(scheduler)
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

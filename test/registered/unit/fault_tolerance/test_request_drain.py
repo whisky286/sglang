@@ -167,10 +167,7 @@ class TestRequestDrain(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         async def command(**kwargs):
             events.append(kwargs["command"])
             self.assertTrue(requests)
-            self.assertEqual(
-                manager.should_reject_admission(),
-                kwargs["command"] not in ("recover_prepare", "recover_poll"),
-            )
+            self.assertFalse(manager.should_reject_admission())
             return set(kwargs["target_ranks"])
 
         manager._send_command_collect = AsyncMock(side_effect=command)

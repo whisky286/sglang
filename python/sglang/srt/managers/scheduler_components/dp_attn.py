@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
 
+
 def _resolve_elastic_world_dp_size(
     dp_size: int,
     *,
@@ -98,36 +99,35 @@ class MLPSyncBatchInfo:
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
+    recovery_epochs: Optional[tuple[int, int]] = None
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
-        return torch.tensor(
-            [
-                self.num_tokens,
-                self.num_tokens_for_logprob,
-                int(self.can_cuda_graph),
-                int(self.is_extend_in_batch),
-                int(self.local_can_run_tbo),
-                self.local_forward_mode,
-                int(self.can_run_breakable_cuda_graph),
-            ],
-            device=device,
-            dtype=dtype,
-        )
+        values = [
+            self.num_tokens,
+            self.num_tokens_for_logprob,
+            int(self.can_cuda_graph),
+            int(self.is_extend_in_batch),
+            int(self.local_can_run_tbo),
+            self.local_forward_mode,
+            int(self.can_run_breakable_cuda_graph),
+        ]
+        if self.recovery_epochs is not None:
+            values.extend(self.recovery_epochs)
+        return torch.tensor(values, device=device, dtype=dtype)
 
     def _get_fallback_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
-        return torch.tensor(
-            [
-                0,  # num_tokens
-                0,  # num_tokens_for_logprob
-                1,  # can_cuda_graph
-                0,  # is_extend_in_batch
-                1,  # local_can_run_tbo
-                ForwardMode.IDLE.value,  # local_forward_mode
-                0,  # can_run_breakable_cuda_graph
-            ],
-            device=device,
-            dtype=dtype,
-        )
+        values = [
+            0,  # num_tokens
+            0,  # num_tokens_for_logprob
+            1,  # can_cuda_graph
+            0,  # is_extend_in_batch
+            1,  # local_can_run_tbo
+            ForwardMode.IDLE.value,  # local_forward_mode
+            0,  # can_run_breakable_cuda_graph
+        ]
+        if self.recovery_epochs is not None:
+            values.extend((0, 0))
+        return torch.tensor(values, device=device, dtype=dtype)
 
     def all_gather(
         self,
@@ -204,6 +204,8 @@ class MLPSyncBatchInfo:
                 device=tp_active_ranks.device,
             )
         tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
+        if self.recovery_epochs is not None:
+            self.recovery_epochs = tuple(tp_info[:, 7:9].max(dim=0).values.tolist())
 
         tp0_info = global_info_tensor[:, 0, :]
         self.tp0_info = tp0_info
@@ -255,6 +257,8 @@ def prepare_mlp_sync_batch_raw(
     disable_overlap_schedule: bool,
     offload_tags: set[str],
     dwdp: bool = False,
+    recovery_epochs: Optional[tuple[int, int]] = None,
+    on_recovery_boundary: Optional[Callable[[tuple[int, int]], bool]] = None,
 ):
     # Check if other DP workers have running batches
     if (
@@ -339,6 +343,7 @@ def prepare_mlp_sync_batch_raw(
         local_can_run_tbo=local_can_run_tbo,
         local_forward_mode=local_forward_mode,
         can_run_breakable_cuda_graph=can_run_breakable_cuda_graph,
+        recovery_epochs=recovery_epochs,
     )
 
     if not skip_all_gather:
@@ -353,6 +358,30 @@ def prepare_mlp_sync_batch_raw(
                 mlp_sync_info.tp0_info[:, 4:6],
             )
         )
+
+        if (
+            on_recovery_boundary is not None
+            and mlp_sync_info.recovery_epochs is not None
+            and any(mlp_sync_info.recovery_epochs)
+            and on_recovery_boundary(mlp_sync_info.recovery_epochs)
+        ):
+            # 切换前的任务量来自旧成员组。保留已选批次，用新成员组重新交换一次；
+            # 新成员从空闲循环参加同一次交换，之后再执行模型。
+            return prepare_mlp_sync_batch_raw(
+                local_batch,
+                dp_size=dp_size,
+                attn_tp_size=attn_tp_size,
+                attn_cp_size=attn_cp_size,
+                tp_group=tp_group,
+                get_idle_batch=get_idle_batch,
+                disable_cuda_graph=disable_cuda_graph,
+                require_mlp_tp_gather=require_mlp_tp_gather,
+                disable_overlap_schedule=disable_overlap_schedule,
+                offload_tags=offload_tags,
+                dwdp=dwdp,
+                recovery_epochs=(0, 0),
+                on_recovery_boundary=on_recovery_boundary,
+            )
 
     # Decide whether to emit idle batch
     if skip_all_gather:
@@ -402,6 +431,8 @@ class SchedulerDPAttnAdapter:
     enable_overlap: bool
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
+    get_recovery_epochs: Optional[Callable[[], tuple[int, int]]] = None
+    on_recovery_boundary: Optional[Callable[[tuple[int, int]], bool]] = None
 
     def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
         return prepare_mlp_sync_batch_raw(
@@ -416,6 +447,10 @@ class SchedulerDPAttnAdapter:
             disable_overlap_schedule=self.server_args.disable_overlap_schedule,
             offload_tags=self.offload_tags,
             dwdp=self.server_args.dwdp_size > 1,
+            recovery_epochs=self.get_recovery_epochs()
+            if self.get_recovery_epochs
+            else None,
+            on_recovery_boundary=self.on_recovery_boundary,
         )
 
     def maybe_prepare_mlp_sync_batch(

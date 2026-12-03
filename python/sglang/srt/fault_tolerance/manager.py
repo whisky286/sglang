@@ -42,11 +42,12 @@ class PendingFTCommand:
     acked: set[int] = dataclasses.field(default_factory=set)
     failed: Dict[int, str] = dataclasses.field(default_factory=dict)
     messages: Dict[int, str] = dataclasses.field(default_factory=dict)
+    fail_fast: bool = False
 
     def finish_if_ready(self) -> None:
-        if (
-            not self.future.done()
-            and self.acked.union(self.failed) >= self.target_ranks
+        if not self.future.done() and (
+            self.acked.union(self.failed) >= self.target_ranks
+            or (self.fail_fast and self.failed)
         ):
             self.future.set_result(None)
 
@@ -229,11 +230,14 @@ class FaultToleranceManager:
             return await self._apply_scale_down(ranks, timeout)
         except asyncio.CancelledError:
             if self._recovering_phase == "switch":
+                self._recovering_phase = "failed"
                 self._failstop(
                     "NPU recovery cancelled after switch began; serving state may have changed"
                 )
             raise
         except Exception as exc:
+            if self._recovering_phase == "switch":
+                self._recovering_phase = "failed"
             self._failstop(f"fault tolerance apply {instruction} failed: {exc}")
 
     async def _apply_retry(self, timeout: int) -> tuple[int, dict]:
@@ -419,40 +423,22 @@ class FaultToleranceManager:
         self._recovering_phase = "switch"
         self._prepare_interrupt = None
         logger.info(
-            "NPU FT switch started epoch=%s prepare_sec=%.3f; admission closed",
+            "NPU FT switch started epoch=%s prepare_sec=%.3f; admission open",
             epoch,
             prepared - started,
         )
         await self._send_command_collect(
-            command="recover_pause",
-            target_ranks=survivors,
-            timeout_sec=timeout,
-            membership_epoch=epoch,
-        )
-        await self._send_command_collect(
-            command="recover_install",
-            target_ranks=survivors,
-            timeout_sec=timeout,
-            membership_epoch=epoch,
-        )
-        await self._send_command_collect(
-            command="recover_validate",
+            command="recover_switch",
             target_ranks=list(range(st.dp_size)),
             timeout_sec=timeout,
             active_global_rank_mask=[True] * st.global_rank_count,
-            membership_epoch=st.membership_epoch,
+            membership_epoch=epoch,
         )
-        if self._recovery_exited_ranks:
-            raise RuntimeError("scheduler exited during NPU recovery validation")
+        if st.has_incident() or self._recovery_exited_ranks:
+            raise RuntimeError("membership fault during NPU recovery switch")
         await self._publish_route_dp_mask(target, timeout)
-        await self._send_command_collect(
-            command="recover_commit",
-            target_ranks=list(range(st.dp_size)),
-            timeout_sec=timeout,
-            membership_epoch=st.membership_epoch,
-        )
-        if self._recovery_exited_ranks:
-            raise RuntimeError("scheduler exited during NPU recovery commit")
+        if st.has_incident() or self._recovery_exited_ranks:
+            raise RuntimeError("membership fault during NPU route publication")
         self._process_event_floor_epoch = st.membership_epoch
         self._recovering_epoch = None
         self._recovering_phase = None
@@ -468,7 +454,10 @@ class FaultToleranceManager:
         return 200, body
 
     def should_reject_admission(self) -> bool:
-        if self._recovering_phase == "prepare" and not self.state.has_incident():
+        if (
+            self._recovering_phase in ("prepare", "switch")
+            and not self.state.has_incident()
+        ):
             return not any(self._route_dp_mask)
         return self.state.should_reject_admission(self._route_dp_mask)
 
@@ -678,7 +667,9 @@ class FaultToleranceManager:
             return set()
         request_id = uuid.uuid4().hex
         pending = PendingFTCommand(
-            target_ranks=targets, future=self.event_loop.create_future()
+            target_ranks=targets,
+            future=self.event_loop.create_future(),
+            fail_fast=command == "recover_switch",
         )
         self._pending_commands[request_id] = pending
         req = FaultToleranceCommandReqInput(

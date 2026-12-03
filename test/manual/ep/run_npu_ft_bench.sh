@@ -524,8 +524,8 @@ parallel_capacity() {
     {load_window:$load_summary[0],control_elapsed:(([$events[]|select(.event=="recover_returned")|.at]|first)-([$events[]|select(.event=="recover_started")|.at]|first))}' > "$CASE_DIR/summary.json"
   # 旧串行基线也用相同负载采集；只有候选实现要求重叠判据成立。
   if [ "${FT_EXPECT_PARALLEL:-1}" = 1 ]; then
-    jq -e '.overlap_pass and .long_spans_switch' "$CASE_DIR/summary.json" >/dev/null || \
-      { ft_fail "重叠或跨切换请求证据不足，保留全部原始结果"; return 1; }
+    jq -e '.overlap_pass and .long_spans_switch and (.switch_admission_pass!=false)' "$CASE_DIR/summary.json" >/dev/null || \
+      { ft_fail "重叠、跨切换请求或切换接入检查未通过，保留全部原始结果"; return 1; }
   fi
   ft_collect_request_timings "$SERVER_DIR/server.log" "$CASE_DIR/request-timings.json"
   server_stop

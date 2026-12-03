@@ -46,6 +46,9 @@ def recovery_config_error(args) -> str | None:
         "requires_atomic_eplb": getattr(args, "eplb_rebalance_layers_per_chunk", None)
         is None,
         "requires_no_overlap": getattr(args, "disable_overlap_schedule", False),
+        "requires_mlp_sync": getattr(args, "dwdp_size", 1) == 1
+        and os.getenv("SGLANG_SCHEDULER_SKIP_ALL_GATHER", "0").lower()
+        not in ("1", "true", "yes", "on"),
         "requires_deepep_low_latency": getattr(args, "moe_a2a_backend", None)
         == "deepep"
         and getattr(args, "deepep_mode", None) == "low_latency",
@@ -458,59 +461,55 @@ def install_survivor(scheduler, request):
     scheduler._ft_candidate = None
 
 
-def synchronize_initial_cohort(scheduler):
-    """首次启动等全员完成初始化，再进入带5秒期限的逐步同步。"""
-    args = scheduler.server_args
-    if (
-        not args.enable_npu_ft_recovery
-        or getattr(args, "_npu_ft_recovery", None) is not None
-    ):
-        # 回归成员启动时，存活成员正在服务，不会参加这次启动同步。
-        return
-    from sglang.srt.fault_tolerance.npu_communication import get_npu_ft_communication
-
-    comm = get_npu_ft_communication()
-    logger.info(
-        "NPU FT initial cohort waiting: rank=%s timeout=%s",
-        comm.original_rank,
-        comm.timeout_sec,
-    )
-    work = dist.barrier(group=comm.mlp_sync_group, async_op=True)
-    if work.wait(timeout=timedelta(seconds=comm.timeout_sec)) is False:
-        raise TimeoutError("NPU FT initial cohort did not become ready")
-    logger.info("NPU FT initial cohort ready: rank=%s", comm.original_rank)
-
-
-def pause_at_execution_boundary(scheduler):
-    """选择下一批前交换恢复轮次；空闲成员也参加，确保同时准备和暂停。"""
-    from sglang.srt.fault_tolerance.npu_communication import (
-        all_gather_into_tensor_with_timeout,
-        get_npu_ft_communication,
-    )
-
-    if scheduler._engine_paused or not scheduler.server_args.enable_npu_ft_recovery:
-        return
-    comm = get_npu_ft_communication()
-    pending = getattr(scheduler, "_ft_pending_pause", None)
+def recovery_epochs(scheduler):
+    """恢复标志附在已有MLP任务量交换中，不增加逐步通信。"""
     prepare = getattr(scheduler, "_ft_pending_prepare", None)
-    local = torch.tensor(
-        [
-            prepare.membership_epoch if prepare else 0,
-            pending.membership_epoch if pending else 0,
-        ],
-        dtype=torch.int64,
+    switch = getattr(scheduler, "_ft_pending_switch", None)
+    return (
+        prepare.membership_epoch if prepare else 0,
+        switch.membership_epoch if switch else 0,
     )
-    epochs = torch.empty(len(comm.active_original_ranks), 2, dtype=torch.int64)
-    all_gather_into_tensor_with_timeout(
-        epochs.flatten(),
-        local,
-        group=comm.mlp_sync_group,
-        timeout_sec=5,
-    )
-    prepare_epoch = int(epochs[:, 0].max())
-    if prepare_epoch:
-        from sglang.srt.managers.io_struct import FaultToleranceCommandReqInput
 
+
+def complete_recovery_switch(scheduler, request, *, survivor):
+    """在执行边界内安装、验证并继续；存活Scheduler不进入暂停循环。"""
+    logger.info(
+        "NPU FT switch boundary started epoch=%s rank=%s; scheduler_paused=%s",
+        request.membership_epoch,
+        scheduler.ps.dp_rank,
+        scheduler._engine_paused,
+    )
+    if survivor:
+        scheduler.device_module.synchronize()
+        install_survivor(scheduler, request)
+    scheduler._ft_recovery_epoch = request.membership_epoch
+    validate_cohort(scheduler, request)
+    scheduler._ft_recovery_validated = True
+    scheduler.server_args.override("npu_ft.recover_committed", _npu_ft_recovery=None)
+    runner = scheduler.tp_worker.model_runner
+    runner._npu_ft_preparing = False
+    if runner.eplb_manager is not None:
+        runner.eplb_manager.reset_generator()
+    # 新成员在独立加载期间不执行推理；健康检查后参加下一次全员MLP同步。
+    # 存活成员在本函数前后均保持调度开启。
+    scheduler._engine_paused = False
+    scheduler._ft_pause_deadline = None
+    logger.info(
+        "NPU FT switch boundary completed epoch=%s rank=%s; requests and KV retained; scheduler not paused",
+        request.membership_epoch,
+        scheduler.ps.dp_rank,
+    )
+
+
+def apply_recovery_boundary(scheduler, epochs):
+    """所有存活成员从同一次MLP交换读到轮次，在该调用内完成切换。"""
+    from sglang.srt.fault_tolerance.npu_communication import get_npu_ft_communication
+    from sglang.srt.managers.io_struct import FaultToleranceCommandReqInput
+
+    comm = get_npu_ft_communication()
+    prepare_epoch, switch_epoch = epochs
+    prepare = getattr(scheduler, "_ft_pending_prepare", None)
+    if prepare_epoch > comm.generation:
         request = prepare or FaultToleranceCommandReqInput(
             request_id="boundary",
             command="recover_prepare",
@@ -527,6 +526,7 @@ def pause_at_execution_boundary(scheduler):
         if prepare_epoch > getattr(scheduler, "_ft_attempt_epoch", 0):
             scheduler._ft_attempt_epoch = prepare_epoch
             scheduler._ft_prepare_error = None
+            scheduler._ft_recovery_validated = False
             try:
                 prepare_survivor(scheduler, request)
             except Exception as exc:
@@ -536,28 +536,31 @@ def pause_at_execution_boundary(scheduler):
                 scheduler, prepare, getattr(scheduler, "_ft_prepare_error", None)
             )
             scheduler._ft_pending_prepare = None
-    epoch = int(epochs[:, 1].max())
-    if not epoch:
-        return
-    # 任一成员收到暂停消息后，全员在这一次循环边界暂停。
-    # 尚未收到消息的成员继续读取控制队列，收到后再回 ACK。
+    if switch_epoch <= comm.generation:
+        return False
     context = getattr(scheduler, "_ft_candidate", None)
-    if context is None or context.plan.membership_epoch != epoch:
-        raise ValueError("NPU pause does not match the local candidate")
-    scheduler.device_module.synchronize()
-    scheduler._engine_paused = True
-    scheduler._ft_recovery_epoch = epoch
-    scheduler._ft_pause_deadline = time.monotonic() + comm.timeout_sec
-    logger.info(
-        "NPU FT switch boundary epoch=%s rank=%s; requests and KV retained; running=%s waiting=%s",
-        epoch,
-        comm.original_rank,
-        len(getattr(getattr(scheduler, "running_batch", None), "reqs", ())),
-        len(getattr(scheduler, "waiting_queue", ())),
+    if context is None or context.plan.membership_epoch != switch_epoch:
+        raise ValueError("NPU switch does not match the local candidate")
+    pending = getattr(scheduler, "_ft_pending_switch", None)
+    request = pending or FaultToleranceCommandReqInput(
+        request_id="boundary",
+        command="recover_switch",
+        target_ranks=[],
+        membership_epoch=switch_epoch,
+        active_mask=[True] * scheduler.server_args.tp_size,
     )
+    if request.membership_epoch != switch_epoch:
+        raise ValueError("NPU switch boundary epochs disagree")
+    try:
+        complete_recovery_switch(scheduler, request, survivor=True)
+    except Exception as exc:
+        if pending is not None:
+            acknowledge_boundary(scheduler, pending, str(exc))
+        raise
     if pending is not None:
         acknowledge_boundary(scheduler, pending)
-        scheduler._ft_pending_pause = None
+        scheduler._ft_pending_switch = None
+    return True
 
 
 def acknowledge_boundary(scheduler, request, error=None):

@@ -4,7 +4,7 @@
 
 本轮实机确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
 
-首轮完整测试曾在cancel服务启动时失败，单独cancel重跑和第二轮完整测试通过。完整失败栈显示一个rank仍在初始化，另一个已进入新增的5秒执行边界同步并超时，随后其余rank也超时。当前补入首次全员就绪同步：所有初始成员完成Scheduler初始化后，才发布ready和进入逐步同步；使用原启动期限，保留逐步同步的5秒故障检测。回归新成员跳过这次启动同步，存活成员继续推理。**新增启动同步尚未NPU验证，不能以e0035fc79e的6/6替代。**
+当前试验版改为边界内切换：恢复轮次附带在已有MLP任务量交换中，正常步骤仍一次collective；存活Scheduler不设置暂停标志，准备及切换都保持接入。切换期间组安装/预热仍会阻塞下一次模型执行，不能称零停顿。为旧独立同步添加的首次启动barrier已删除。**当前试验版只有本机CPU和Gloo检查，不能沿用e0035fc79e的6/6结论。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
@@ -43,7 +43,7 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两份完整日志都显示：第二次故障后，旧 recover 返回503；rank 0/3 在前向后的设备成员 mask 检查处同步超时，再回到暂停的控制循环。暂停循环仍会处理 `scale_down`；首轮杀 rank 1 后也出现同一类507046，但第一次缩容成功。因此，仅凭507046不能断定候选通信组已经破坏设备，也不能把600秒无响应归因于暂停状态本身。
 
-代码中 DPC 原来按顺序同步发送：如果发往已经退出的 rank 2 时没有接收者，PUSH socket 会一直等待，后面的 rank 3 收不到消息，后续缩容也无法处理。本机真实 ZeroMQ 已复现这一缺陷。修复后两轮实机均收到第二次缩容并恢复两卡；启动预热超时按下节独立处理。
+代码中 DPC 原来按顺序同步发送：如果发往已经退出的 rank 2 时没有接收者，PUSH socket 会一直等待，后面的 rank 3 收不到消息，后续缩容也无法处理。本机真实 ZeroMQ 已复现这一缺陷。修复后两轮实机均收到第二次缩容并恢复两卡；当前版进一步移除了独立恢复同步和对应启动barrier，按下节重新验收。
 
 先在 NPU 仓库根目录运行两次独立的 survivor-fault，再用上面的 all 命令回归整组。服务与负载参数保持一致：
 
@@ -64,9 +64,9 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两次都需要旧 recover=503、second-scale-down=200、rank 0/3 PID和启动时间不变、候选清理完成、两卡真实生成成功。只收到503不算通过。失败时查看 `FT command sent` 与各 rank 的 `FT command received`；已收到缩容后，再沿 `device recovery started/completed`、`mapping applied`、`health gate completed` 定位。保留完整 server.log，不能靠延长超时宣布通过。
 
-## 首次就绪同步的复验
+## 边界内切换的复验
 
-运行两轮完整验收，覆盖多个独立服务启动；任一启动失败立即停止并保留现场，不在脚本内自动重试。每次首次启动应看到四个rank的 `NPU FT initial cohort waiting/ready`，再进入模型服务；回归的新成员不会打印这组启动同步日志。
+运行两轮完整验收，覆盖多个独立启动及同服务三轮恢复；任一失败立即停止并保留现场。切换日志应出现四个rank的 `switch boundary completed ... scheduler not paused`，脚本按本轮epoch逐一检查；存活成员started日志的scheduler_paused应为False，新成员独立准备时允许为True。旧的initial cohort waiting/ready和独立recover_pause/install/validate/commit阶段已删除。
 
 ```bash
 cd /home/hww/projects/sglang &&
@@ -80,10 +80,10 @@ FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
 FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
 bash test/manual/ep/run_npu_ft_bench.sh reliability \
   --case all --repeat-cycles 3 --rounds 2 \
-  --output "artifacts/npu_ft/reliability-startup-fence-$(date +%Y%m%d-%H%M%S)"
+  --output "artifacts/npu_ft/reliability-inband-$(date +%Y%m%d-%H%M%S)"
 ```
 
-预期12/12通过，并保留各服务完整日志和脚本检查的PID/请求结果。已有成功只覆盖单模型、单机、指定故障rank与关闭图/overlap的配置；重复启动通过也不能证明所有环境不再出现通信超时。
+预期12/12通过，并保留各服务完整日志和脚本检查的PID/请求结果。normal摘要新增switch_probes_sent和switch_admission_pass：命中切换窗口的探针必须HTTP200，未命中则为null，不把它说成已验证切换接入。switch_sec指整个边界内切换控制耗时，模型实际等待还需看SSE间隔。已有成功只覆盖单模型、单机、指定故障rank与关闭图/overlap的配置；重复启动通过也不能证明所有环境不再出现通信超时。
 
 ## 先单独检查同一服务多轮
 

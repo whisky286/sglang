@@ -259,6 +259,14 @@ ft_recover() {
       if .rank==$target then ($a.pid!=$b.pid or $a.start_ticks!=$b.start_ticks)
       else ($a.pid==$b.pid and $a.start_ticks==$b.start_ticks) end)' >/dev/null
   ft_generation rejoined "$FAULT_RANK"
+  if [ "${FT_EXPECT_PARALLEL:-1}" = 1 ] && [ -f "${SERVER_DIR:-}/server.log" ]; then
+    local epoch rank
+    epoch=$(jq -er '.membership_epoch' "$CASE_DIR/recover.json")
+    for rank in 0 1 2 3; do
+      grep -Fq "NPU FT switch boundary completed epoch=$epoch rank=$rank; requests and KV retained; scheduler not paused" \
+        "$SERVER_DIR/server.log" || { ft_fail "rank $rank 缺少本轮边界内切换完成记录"; return 1; }
+    done
+  fi
   ft_event recovered_rank_generated
   if [ -n "${LOG_JOB:-}" ]; then
     ft_stop_job "$LOG_JOB"; LOG_JOB=

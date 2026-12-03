@@ -53,13 +53,8 @@ class TestParallelControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.assertFalse(manager.should_reject_admission())
                 preparing.set()
                 await release.wait()
-            elif kw["command"] in (
-                "recover_pause",
-                "recover_install",
-                "recover_validate",
-                "recover_commit",
-            ):
-                self.assertTrue(manager.should_reject_admission())
+            elif kw["command"] == "recover_switch":
+                self.assertFalse(manager.should_reject_admission())
                 self.assertIn("existing", requests)
             return set(kw["target_ranks"])
 
@@ -90,10 +85,7 @@ class TestParallelControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             [
                 "recover_prepare",
                 "recover_poll",
-                "recover_pause",
-                "recover_install",
-                "recover_validate",
-                "recover_commit",
+                "recover_switch",
             ],
         )
         self.assertGreaterEqual(
@@ -180,12 +172,12 @@ class TestParallelControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         self.assertFalse(manager.state.has_incident())
         self.assertFalse(manager.should_reject_admission())
 
-    async def test_cancel_after_pause_does_not_claim_rollback(self):
+    async def test_cancel_during_switch_does_not_claim_rollback(self):
         manager = make_manager()
         paused = asyncio.Event()
 
         async def command(**kw):
-            if kw["command"] == "recover_install":
+            if kw["command"] == "recover_switch":
                 paused.set()
                 await asyncio.Event().wait()
             return set(kw["target_ranks"])
@@ -307,48 +299,6 @@ class TestParallelRuntime(CustomTestCase):
             recovery.abort_survivor(scheduler, request("recover_abort", 1))
         self.assertFalse(scheduler.tp_worker.model_runner._npu_ft_preparing)
 
-    def test_pause_signal_stops_all_members_at_the_same_execution_boundary(self):
-        for received_local in (False, True):
-            with self.subTest(received_local=received_local):
-                scheduler, _, comm = self.scheduler()
-                scheduler.server_args = SimpleNamespace(enable_npu_ft_recovery=True)
-                scheduler.ps = SimpleNamespace(dp_rank=0)
-                scheduler._engine_paused = False
-                scheduler._ft_candidate = SimpleNamespace(
-                    plan=SimpleNamespace(membership_epoch=2)
-                )
-                scheduler.device_module = Mock()
-                scheduler.ipc_channels = Mock()
-                scheduler.running_batch = object()
-                scheduler.req_to_token_pool = object()
-                saved = scheduler.running_batch, scheduler.req_to_token_pool
-                if received_local:
-                    scheduler._ft_pending_pause = request("recover_pause")
-
-                def gather(output, local, **kw):
-                    output.copy_(torch.tensor([0, 2, 0, 0, 0, 0]))
-
-                with (
-                    patch(
-                        "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                        return_value=comm,
-                    ),
-                    patch(
-                        "sglang.srt.fault_tolerance.npu_communication.all_gather_into_tensor_with_timeout",
-                        side_effect=gather,
-                    ),
-                ):
-                    recovery.pause_at_execution_boundary(scheduler)
-                self.assertTrue(scheduler._engine_paused)
-                self.assertEqual(scheduler._ft_recovery_epoch, 2)
-                self.assertEqual(
-                    saved, (scheduler.running_batch, scheduler.req_to_token_pool)
-                )
-                self.assertEqual(
-                    scheduler.ipc_channels.send_to_tokenizer.send_output.call_count,
-                    int(received_local),
-                )
-
     def test_health_forward_restores_live_request_table_on_success_and_failure(self):
         distributed = ModuleType("sglang.srt.distributed.parallel_state")
         group = SimpleNamespace(device_group=Mock())
@@ -402,10 +352,10 @@ class TestParallelRuntime(CustomTestCase):
                     if failure:
                         with self.assertRaisesRegex(RuntimeError, "forward failed"):
                             recovery.validate_cohort(
-                                scheduler, request("recover_validate")
+                                scheduler, request("recover_switch")
                             )
                     else:
-                        recovery.validate_cohort(scheduler, request("recover_validate"))
+                        recovery.validate_cohort(scheduler, request("recover_switch"))
                 self.assertTrue(torch.equal(table, original))
 
     def test_stale_control_messages_do_not_pause_current_membership(self):
@@ -429,10 +379,7 @@ class TestParallelRuntime(CustomTestCase):
         ):
             for command in (
                 "recover_prepare",
-                "recover_pause",
-                "recover_install",
-                "recover_validate",
-                "recover_commit",
+                "recover_switch",
                 "recover_abort",
             ):
                 self.assertFalse(method(scheduler, request(command, 2)).success)
