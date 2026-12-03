@@ -5216,6 +5216,13 @@ def run_scheduler_process(
             dp_rank,
         )
 
+        if server_args.enable_npu_ft_recovery:
+            from sglang.srt.fault_tolerance.npu_recovery import (
+                synchronize_initial_cohort,
+            )
+
+            synchronize_initial_cohort(scheduler)
+
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 

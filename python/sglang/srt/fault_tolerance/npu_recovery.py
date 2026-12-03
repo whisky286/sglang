@@ -458,6 +458,29 @@ def install_survivor(scheduler, request):
     scheduler._ft_candidate = None
 
 
+def synchronize_initial_cohort(scheduler):
+    """首次启动等全员完成初始化，再进入带5秒期限的逐步同步。"""
+    args = scheduler.server_args
+    if (
+        not args.enable_npu_ft_recovery
+        or getattr(args, "_npu_ft_recovery", None) is not None
+    ):
+        # 回归成员启动时，存活成员正在服务，不会参加这次启动同步。
+        return
+    from sglang.srt.fault_tolerance.npu_communication import get_npu_ft_communication
+
+    comm = get_npu_ft_communication()
+    logger.info(
+        "NPU FT initial cohort waiting: rank=%s timeout=%s",
+        comm.original_rank,
+        comm.timeout_sec,
+    )
+    work = dist.barrier(group=comm.mlp_sync_group, async_op=True)
+    if work.wait(timeout=timedelta(seconds=comm.timeout_sec)) is False:
+        raise TimeoutError("NPU FT initial cohort did not become ready")
+    logger.info("NPU FT initial cohort ready: rank=%s", comm.original_rank)
+
+
 def pause_at_execution_boundary(scheduler):
     """选择下一批前交换恢复轮次；空闲成员也参加，确保同时准备和暂停。"""
     from sglang.srt.fault_tolerance.npu_communication import (

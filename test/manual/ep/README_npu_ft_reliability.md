@@ -1,18 +1,20 @@
 # 并行容量恢复：一键可靠性验收
 
-这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`a3313f28aa` 的 NPU 回传结果是 **5/6 通过**：normal、同服务三轮 repeat、joiner-exit、timeout、cancel 通过；survivor-fault 连续两次失败。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/6b16c8550b94a724672bd3f0afb7639d818d08b7/validation/2026-12-02-reliability/REPORT.md)。
+这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`e0035fc79e` 已由用户回传 NPU 验证：survivor-fault两轮通过，随后完整六场景6/6通过。正常场景准备30.542秒、切换4.822秒，准备内27条新请求完成、输出521 token，1536-token长流正常跨切换。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/75ae755f6edbdf5aa0f21076d98caa6951ab4cf4/validation/2026-12-03-reliability-fix/REPORT.md)。
 
-本次修正 DPC 向失联成员发送消息时的阻塞：开启 FT 后，控制消息发送失败会返回失败回执，并继续通知其他目标；生成请求未入队则明确失败，不自动重发。准备失败清理跳过已确认退出的成员。新增日志记录控制消息的发送、接收、完成，以及设备恢复和健康检查的进度。**这次修正只完成本机 CPU 检查，第二次故障后的 NPU 恢复仍未验证。**
+本轮实机确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
+
+首轮完整测试曾在cancel服务启动时失败，单独cancel重跑和第二轮完整测试通过。完整失败栈显示一个rank仍在初始化，另一个已进入新增的5秒执行边界同步并超时，随后其余rank也超时。当前补入首次全员就绪同步：所有初始成员完成Scheduler初始化后，才发布ready和进入逐步同步；使用原启动期限，保留逐步同步的5秒故障检测。回归新成员跳过这次启动同步，存活成员继续推理。**新增启动同步尚未NPU验证，不能以e0035fc79e的6/6替代。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
 ## 一次运行六个场景
 
-在已更新 `parallel-capacity-recovery` 分支的 NPU 仓库根目录、原 sglang-ft/CANN 环境执行。端口 31000 和可见设备 0–3 必须可用；脚本发现端口已有服务会报错，不会停止其他服务。
+在已更新 `parallel-capacity-recovery` 分支的 NPU 仓库根目录、原 sglang-ft/CANN 环境执行。沿用最新实机的可见设备4–7，端口31000和这些设备必须可用；脚本发现端口已有服务会报错，不会停止其他服务。
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -41,7 +43,7 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两份完整日志都显示：第二次故障后，旧 recover 返回503；rank 0/3 在前向后的设备成员 mask 检查处同步超时，再回到暂停的控制循环。暂停循环仍会处理 `scale_down`；首轮杀 rank 1 后也出现同一类507046，但第一次缩容成功。因此，仅凭507046不能断定候选通信组已经破坏设备，也不能把600秒无响应归因于暂停状态本身。
 
-代码中 DPC 原来按顺序同步发送：如果发往已经退出的 rank 2 时没有接收者，PUSH socket 会一直等待，后面的 rank 3 收不到消息，后续缩容也无法处理。本机真实 ZeroMQ 已复现这一缺陷。旧实机附件缺少 DPC 堆栈，**它是否解释本次全部失败，仍需修复后的实机复验**。
+代码中 DPC 原来按顺序同步发送：如果发往已经退出的 rank 2 时没有接收者，PUSH socket 会一直等待，后面的 rank 3 收不到消息，后续缩容也无法处理。本机真实 ZeroMQ 已复现这一缺陷。修复后两轮实机均收到第二次缩容并恢复两卡；启动预热超时按下节独立处理。
 
 先在 NPU 仓库根目录运行两次独立的 survivor-fault，再用上面的 all 命令回归整组。服务与负载参数保持一致：
 
@@ -50,7 +52,7 @@ cd /home/hww/projects/sglang &&
 git switch parallel-capacity-recovery &&
 git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -62,11 +64,32 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两次都需要旧 recover=503、second-scale-down=200、rank 0/3 PID和启动时间不变、候选清理完成、两卡真实生成成功。只收到503不算通过。失败时查看 `FT command sent` 与各 rank 的 `FT command received`；已收到缩容后，再沿 `device recovery started/completed`、`mapping applied`、`health gate completed` 定位。保留完整 server.log，不能靠延长超时宣布通过。
 
+## 首次就绪同步的复验
+
+运行两轮完整验收，覆盖多个独立服务启动；任一启动失败立即停止并保留现场，不在脚本内自动重试。每次首次启动应看到四个rank的 `NPU FT initial cohort waiting/ready`，再进入模型服务；回归的新成员不会打印这组启动同步日志。
+
+```bash
+cd /home/hww/projects/sglang &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case all --repeat-cycles 3 --rounds 2 \
+  --output "artifacts/npu_ft/reliability-startup-fence-$(date +%Y%m%d-%H%M%S)"
+```
+
+预期12/12通过，并保留各服务完整日志和脚本检查的PID/请求结果。已有成功只覆盖单模型、单机、指定故障rank与关闭图/overlap的配置；重复启动通过也不能证明所有环境不再出现通信超时。
+
 ## 先单独检查同一服务多轮
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 FT_REQUEST_TIMEOUT=900 \
