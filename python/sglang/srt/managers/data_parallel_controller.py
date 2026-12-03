@@ -38,6 +38,7 @@ from sglang.srt.managers.io_struct import (
     BlockReqInput,
     ElasticScaleUpdateReq,
     FaultToleranceCommandReqInput,
+    FaultToleranceCommandReqOutput,
     FaultToleranceDPCRecoverReqInput,
     FaultToleranceDPCShutdownReqInput,
     ProcessActiveRanksOutput,
@@ -287,26 +288,58 @@ class DataParallelController:
         if server_args.enable_metrics:
             start_cpu_monitor_thread("data_parallel_controller")
 
+    def _send_to_worker(self, rank, obj):
+        worker = self.workers[rank]
+        if not self.server_args.enable_fault_tolerance:
+            sock_send(worker, obj)
+            return True
+        # PUSH 端没有接收者时会一直等待；不能让失联成员挡住其他成员的控制消息。
+        # 未入队就返回失败，不在连接恢复后重发旧轮次或结果未知的请求。
+        try:
+            if worker is not None:
+                sock_send(worker, obj, flags=zmq.NOBLOCK)
+                return True
+        except zmq.Again:
+            pass
+        logger.warning(
+            "FT worker delivery unavailable: rank=%s type=%s command=%s request_id=%s",
+            rank,
+            type(obj).__name__,
+            getattr(obj, "command", None),
+            getattr(obj, "request_id", None),
+        )
+        return False
+
+    def _send_work_to_worker(self, rank, req):
+        if not self._send_to_worker(rank, req):
+            self._reject_req(req, f"DP rank {rank} scheduler connection unavailable")
+
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
             if worker is not None and self.status[i]:
-                sock_send(worker, obj)
+                self._send_to_worker(i, obj)
 
     def send_control_message(self, obj):
         for i in self._active_workers[:: self.control_message_step]:
             worker = self.workers[i]
             if worker is not None:
-                sock_send(worker, obj)
+                self._send_to_worker(i, obj)
 
     def send_fault_tolerance_command(self, obj: FaultToleranceCommandReqInput):
         # FT commands are DP-scoped. Each target socket belongs to that DP's
         # attention leader. Do not gate command delivery on route status because
         # recovery may need to resume a DP while its route is still inactive.
         for rank in obj.target_ranks:
-            worker = self.workers[rank]
-            if worker is None:
-                raise ValueError(f"DP rank {rank} has no scheduler socket")
-            sock_send(worker, obj)
+            if not self._send_to_worker(rank, obj):
+                sock_send(
+                    self.send_to_tokenizer,
+                    FaultToleranceCommandReqOutput(
+                        request_id=obj.request_id,
+                        rank=rank,
+                        success=False,
+                        message="scheduler connection unavailable; command not queued",
+                    ),
+                )
 
     def shutdown_dp(self, obj: FaultToleranceDPCShutdownReqInput):
         targets = set(obj.target_dp_ranks)
@@ -1053,7 +1086,7 @@ class DataParallelController:
                     return True
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._send_work_to_worker(rank, req)
             return True
         return False
 
@@ -1078,7 +1111,7 @@ class DataParallelController:
             self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
             if self.status[slot]:
                 logger.debug(f"Choose worker {slot}")
-                sock_send(self.workers[slot], req)
+                self._send_work_to_worker(slot, req)
                 return
             attempts += 1
         raise RuntimeError(
@@ -1095,13 +1128,13 @@ class DataParallelController:
             "prefill or decode instances; send to the router instead."
         )
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[target_rank], req)
+        self._send_work_to_worker(target_rank, req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[target_worker], req)
+        self._send_work_to_worker(target_worker, req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -1110,7 +1143,7 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[target_worker], req)
+        self._send_work_to_worker(target_worker, req)
 
     def event_loop(self):
         poller = zmq.Poller()

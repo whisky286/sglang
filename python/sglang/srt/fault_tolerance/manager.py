@@ -381,7 +381,9 @@ class FaultToleranceManager:
                 )
                 await self._send_command_collect(
                     command="recover_abort",
-                    target_ranks=survivors,
+                    target_ranks=[
+                        rank for rank in survivors if st.process_alive_dp_mask()[rank]
+                    ],
                     timeout_sec=min(timeout, 5),
                     membership_epoch=epoch,
                 )
@@ -690,10 +692,27 @@ class FaultToleranceManager:
             previous_active_mask=previous_active_mask,
         )
         try:
+            if command not in ("recover_poll", "recover_inspect"):
+                logger.info(
+                    "FT command sent: command=%s epoch=%s targets=%s request_id=%s",
+                    command,
+                    membership_epoch,
+                    sorted(targets),
+                    request_id,
+                )
             await self.send_to_scheduler(req)
             await asyncio.wait_for(pending.future, timeout=timeout_sec)
         finally:
             self._pending_commands.pop(request_id, None)
+        if command not in ("recover_poll", "recover_inspect"):
+            logger.info(
+                "FT command completed: command=%s epoch=%s acked=%s failed=%s request_id=%s",
+                command,
+                membership_epoch,
+                sorted(pending.acked),
+                pending.failed,
+                request_id,
+            )
         if pending.failed:
             raise RuntimeError(
                 f"fault tolerance command {command} failed: {pending.failed}"

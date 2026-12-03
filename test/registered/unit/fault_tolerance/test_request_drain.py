@@ -254,7 +254,7 @@ class TestFrontendAndSchedulerDrain(CustomTestCase):
             "python/sglang/srt/managers/scheduler.py",
             "Scheduler",
             "_recover_npu_fault_tolerance_scale_down",
-            {"AbortReq": AbortReq},
+            {"AbortReq": AbortReq, "logger": logging.getLogger(__name__)},
         )
         events = []
         runner = SimpleNamespace(
@@ -279,6 +279,7 @@ class TestFrontendAndSchedulerDrain(CustomTestCase):
 
         worker = SimpleNamespace(
             server_args=SimpleNamespace(enable_npu_ft_recovery=True),
+            ps=SimpleNamespace(dp_rank=0),
             tp_worker=SimpleNamespace(model_runner=runner),
             _ft_discard_inflight_window=close_batches,
             abort_request=cancel_queues,

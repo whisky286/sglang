@@ -4616,7 +4616,13 @@ class Scheduler(
         ):
             raise RuntimeError("could not close the in-flight request window")
         model_runner = self.tp_worker.model_runner
+        logger.info(
+            "NPU FT scale-down device recovery started: rank=%s", self.ps.dp_rank
+        )
         model_runner.recover_npu_device_for_fault_tolerance_scale_down()
+        logger.info(
+            "NPU FT scale-down device recovery completed: rank=%s", self.ps.dp_rank
+        )
         if close_requests:
             # Frontend failures also cover queued requests owned by the dead
             # worker. Cancel survivors' queued work only after device recovery.
@@ -4629,6 +4635,11 @@ class Scheduler(
             self._ft_release_deferred_kv_cache()
 
         self.schedule_stream.synchronize()
+        logger.info(
+            "NPU FT scale-down mapping applied: rank=%s epoch=%s",
+            self.ps.dp_rank,
+            membership_epoch,
+        )
 
         # Use the ordinary ModelRunner dispatch under the existing forward
         # stream. With graphs enabled this must replay the captured decode graph;
@@ -4638,6 +4649,11 @@ class Scheduler(
             model_runner.run_npu_fault_tolerance_dummy_batch(active_mask)
 
         model_runner.synchronize_npu_fault_tolerance_health_gate()
+        logger.info(
+            "NPU FT scale-down health gate completed: rank=%s epoch=%s",
+            self.ps.dp_rank,
+            membership_epoch,
+        )
 
     def handle_fault_tolerance_command(
         self, recv_req: FaultToleranceCommandReqInput
@@ -4646,6 +4662,15 @@ class Scheduler(
         if rank not in recv_req.target_ranks:
             return None
 
+        if recv_req.command not in ("recover_poll", "recover_inspect"):
+            logger.info(
+                "FT command received: command=%s epoch=%s rank=%s paused=%s request_id=%s",
+                recv_req.command,
+                recv_req.membership_epoch,
+                rank,
+                self._engine_paused,
+                recv_req.request_id,
+            )
         if recv_req.command.startswith("recover_"):
             return self._handle_npu_recovery_command(recv_req)
 

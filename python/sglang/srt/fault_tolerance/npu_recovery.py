@@ -398,6 +398,11 @@ def abort_survivor(scheduler, request):
             scheduler._ft_candidate_metadata = None
             scheduler._ft_candidate_source_map = None
             done.set()
+            logger.info(
+                "NPU FT candidate cleanup completed: epoch=%s rank=%s",
+                context.plan.membership_epoch,
+                context.rank,
+            )
         except Exception as exc:
             scheduler._ft_candidate_cleanup_error = str(exc)
             logger.exception(

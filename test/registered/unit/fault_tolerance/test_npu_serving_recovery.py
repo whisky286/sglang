@@ -428,6 +428,9 @@ class TestNpuRecoveryRuntime(CustomTestCase):
                     compile(ast.Module(body=[setup], type_ignores=[]), path, "exec"),
                     {"self": controller, "server_args": args, "port_args": Mock()},
                 )
+                controller._send_to_worker = lambda rank, obj: send(
+                    controller.workers[rank], obj
+                )
                 for active in ([0, 1, 2, 3], [0, 1, 3]):
                     send.reset_mock()
                     controller._active_workers = active

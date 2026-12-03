@@ -1,6 +1,8 @@
 # 并行容量恢复：一键可靠性验收
 
-这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。旧的一键 `parallel` 模式已有 NPU 单轮 PASS；**本轮新增场景、显式取消和资源检查只通过本机检查，尚未执行 NPU 验收**。
+这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`a3313f28aa` 的 NPU 回传结果是 **5/6 通过**：normal、同服务三轮 repeat、joiner-exit、timeout、cancel 通过；survivor-fault 连续两次失败。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/6b16c8550b94a724672bd3f0afb7639d818d08b7/validation/2026-12-02-reliability/REPORT.md)。
+
+本次修正 DPC 向失联成员发送消息时的阻塞：开启 FT 后，控制消息发送失败会返回失败回执，并继续通知其他目标；生成请求未入队则明确失败，不自动重发。准备失败清理跳过已确认退出的成员。新增日志记录控制消息的发送、接收、完成，以及设备恢复和健康检查的进度。**这次修正只完成本机 CPU 检查，第二次故障后的 NPU 恢复仍未验证。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
@@ -34,6 +36,31 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 脚本只针对自己启动的服务树查找进程，发送信号前重新核对 PID 和启动时间。新成员必须不同于原故障进程，状态也必须仍为同一准备轮次。已经进入切换则停止注入，不能把这个结果算成准备失败验收通过。检查与信号之间仍有竞态；若最终结果显示已切换，测试会失败并保留现场，不宣布回滚成功。
 
 `survivor-fault` 中第二次真实故障可能中断已有请求，这是当前分支的既有故障策略；该场景不承诺在途故障请求续推。它验收旧准备失效和两卡恢复服务，不额外验证两个 rank 同时补回。
+
+## 第二次故障的修复与复验
+
+两份完整日志都显示：第二次故障后，旧 recover 返回503；rank 0/3 在前向后的设备成员 mask 检查处同步超时，再回到暂停的控制循环。暂停循环仍会处理 `scale_down`；首轮杀 rank 1 后也出现同一类507046，但第一次缩容成功。因此，仅凭507046不能断定候选通信组已经破坏设备，也不能把600秒无响应归因于暂停状态本身。
+
+代码中 DPC 原来按顺序同步发送：如果发往已经退出的 rank 2 时没有接收者，PUSH socket 会一直等待，后面的 rank 3 收不到消息，后续缩容也无法处理。本机真实 ZeroMQ 已复现这一缺陷。旧实机附件缺少 DPC 堆栈，**它是否解释本次全部失败，仍需修复后的实机复验**。
+
+先在 NPU 仓库根目录运行两次独立的 survivor-fault，再用上面的 all 命令回归整组。服务与负载参数保持一致：
+
+```bash
+cd /home/hww/projects/sglang &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case survivor-fault --repeat-cycles 3 --rounds 2 \
+  --output "artifacts/npu_ft/reliability-survivor-fix-$(date +%Y%m%d-%H%M%S)"
+```
+
+两次都需要旧 recover=503、second-scale-down=200、rank 0/3 PID和启动时间不变、候选清理完成、两卡真实生成成功。只收到503不算通过。失败时查看 `FT command sent` 与各 rank 的 `FT command received`；已收到缩容后，再沿 `device recovery started/completed`、`mapping applied`、`health gate completed` 定位。保留完整 server.log，不能靠延长超时宣布通过。
 
 ## 先单独检查同一服务多轮
 
