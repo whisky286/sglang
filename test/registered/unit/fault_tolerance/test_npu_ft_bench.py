@@ -116,14 +116,25 @@ FAULT_AFTER_TOKENS=1
         (self.path / "recover.json").write_text('{"membership_epoch":2}')
         logdir = self.path / "server"
         logdir.mkdir()
-        for epoch, survivor_paused, ok in (
-            (1, False, False), (2, False, True), (2, True, False)
+        for epoch, survivor_paused, consensus, ok in (
+            (1, True, True, False),
+            (2, True, True, True),
+            (2, False, True, False),
+            (2, True, False, False),
         ):
-            with self.subTest(epoch=epoch, survivor_paused=survivor_paused):
+            with self.subTest(
+                epoch=epoch, survivor_paused=survivor_paused, consensus=consensus
+            ):
                 (logdir / "server.log").write_text(
                     "".join(
-                        f"NPU FT switch boundary started epoch={epoch} rank={r}; scheduler_paused={r == 1 or survivor_paused}\n"
-                        f"NPU FT switch boundary completed epoch={epoch} rank={r}; requests and KV retained; scheduler not paused\n"
+                        f"NPU FT switch boundary started epoch={epoch} rank={r}; scheduler_paused={survivor_paused}\n"
+                        + (
+                            f"NPU FT pause consensus reached epoch={epoch} rank={r}\n"
+                            if r != 1 and consensus
+                            else ""
+                        )
+                        + f"NPU FT switch validated epoch={epoch} rank={r}; requests and KV retained; scheduling paused\n"
+                        f"NPU FT scheduling resumed epoch={epoch} rank={r}; requests and KV retained\n"
                         for r in range(4)
                     )
                 )

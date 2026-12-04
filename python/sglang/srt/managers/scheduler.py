@@ -1773,6 +1773,13 @@ class Scheduler(
             self._check_ft_pause_deadline()
             if self._engine_paused:
                 continue
+            if self.server_args.enable_npu_ft_recovery:
+                from sglang.srt.fault_tolerance.npu_recovery import (
+                    run_recovery_pause_step,
+                )
+
+                if run_recovery_pause_step(self):
+                    continue
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -2025,7 +2032,9 @@ class Scheduler(
             )
 
             get_epochs = lambda: recovery_epochs(self)
-            on_boundary = lambda epochs: apply_recovery_boundary(self, epochs)
+            on_boundary = lambda epochs, consensus: apply_recovery_boundary(
+                self, epochs, consensus
+            )
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
             tp_group=self.tp_group,
             req_to_token_pool=self.req_to_token_pool,
@@ -4755,6 +4764,8 @@ class Scheduler(
             complete_recovery_switch,
             inspect_recovery,
             poll_survivor,
+            request_recovery_pause,
+            resume_recovery,
         )
 
         try:
@@ -4768,24 +4779,23 @@ class Scheduler(
                 )
             if request.membership_epoch < get_npu_ft_communication().generation:
                 raise ValueError("stale NPU recovery command")
-            if request.command == "recover_switch":
-                comm = get_npu_ft_communication()
-                if request.membership_epoch == comm.generation:
-                    if (
-                        getattr(self.server_args, "_npu_ft_recovery", None) is None
-                        and not getattr(self, "_ft_recovery_validated", False)
-                    ):
-                        raise ValueError("NPU switch has not passed its health check")
-                elif getattr(self.server_args, "_npu_ft_recovery", None) is not None:
-                    raise ValueError("NPU joiner membership does not match the switch")
-                else:
-                    if poll_survivor(self, request) != "ready":
-                        raise ValueError("NPU switch requires a ready candidate")
-                    self._ft_pending_switch = request
+            if request.command == "recover_pause":
+                if not request_recovery_pause(self, request):
                     return None
-                # 新成员已安装候选组但仍未接单；在此与存活成员共同验证。
-                if getattr(self.server_args, "_npu_ft_recovery", None) is not None:
-                    complete_recovery_switch(self, request, survivor=False)
+            elif request.command == "recover_switch":
+                comm = get_npu_ft_communication()
+                if not (
+                    request.membership_epoch == comm.generation
+                    and getattr(self, "_ft_recovery_validated", False)
+                ):
+                    complete_recovery_switch(
+                        self,
+                        request,
+                        survivor=getattr(self.server_args, "_npu_ft_recovery", None)
+                        is None,
+                    )
+            elif request.command == "recover_resume":
+                resume_recovery(self, request)
             elif request.command == "recover_prepare":
                 if request.membership_epoch <= get_npu_ft_communication().generation:
                     raise ValueError("stale NPU preparation")

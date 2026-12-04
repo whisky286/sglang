@@ -229,6 +229,12 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.assertEqual(kwargs["target_ranks"], [0, 1, 3])
             if kwargs["command"] == "recover_switch":
                 self.assertEqual(kwargs["target_ranks"], [0, 1, 2, 3])
+                self.assertIn("recover_pause", events)
+            if kwargs["command"] == "recover_pause":
+                self.assertEqual(kwargs["target_ranks"], [0, 1, 3])
+            if kwargs["command"] == "recover_resume":
+                self.assertEqual(kwargs["target_ranks"], [0, 1, 2, 3])
+                self.assertIn("route", events)
             self.assertEqual(kwargs["membership_epoch"], 2)
             return set(kwargs["target_ranks"])
 
@@ -250,8 +256,10 @@ class TestNpuRecoveryControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             [
                 "recover_prepare",
                 "recover_poll",
+                "recover_pause",
                 "recover_switch",
                 "route",
+                "recover_resume",
             ],
         )
         self.assertFalse(manager.should_reject_admission())

@@ -264,11 +264,15 @@ ft_recover() {
     epoch=$(jq -er '.membership_epoch' "$CASE_DIR/recover.json")
     for rank in 0 1 2 3; do
       if [ "$rank" != "$FAULT_RANK" ]; then
-        grep -Fq "NPU FT switch boundary started epoch=$epoch rank=$rank; scheduler_paused=False" \
-          "$SERVER_DIR/server.log" || { ft_fail "存活 rank $rank 未在调度开启时进入本轮切换"; return 1; }
+        grep -Fq "NPU FT pause consensus reached epoch=$epoch rank=$rank" \
+          "$SERVER_DIR/server.log" || { ft_fail "存活 rank $rank 缺少本轮全员暂停共识"; return 1; }
       fi
-      grep -Fq "NPU FT switch boundary completed epoch=$epoch rank=$rank; requests and KV retained; scheduler not paused" \
-        "$SERVER_DIR/server.log" || { ft_fail "rank $rank 缺少本轮边界内切换完成记录"; return 1; }
+      grep -Fq "NPU FT switch boundary started epoch=$epoch rank=$rank; scheduler_paused=True" \
+        "$SERVER_DIR/server.log" || { ft_fail "rank $rank 未暂停就进入本轮切换"; return 1; }
+      grep -Fq "NPU FT switch validated epoch=$epoch rank=$rank; requests and KV retained; scheduling paused" \
+        "$SERVER_DIR/server.log" || { ft_fail "rank $rank 缺少本轮暂停中的健康检查记录"; return 1; }
+      grep -Fq "NPU FT scheduling resumed epoch=$epoch rank=$rank; requests and KV retained" \
+        "$SERVER_DIR/server.log" || { ft_fail "rank $rank 缺少本轮同步恢复记录"; return 1; }
     done
   fi
   ft_event recovered_rank_generated

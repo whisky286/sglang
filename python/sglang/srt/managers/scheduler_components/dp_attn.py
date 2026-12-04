@@ -100,6 +100,7 @@ class MLPSyncBatchInfo:
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
     recovery_epochs: Optional[tuple[int, int]] = None
+    recovery_pause_consensus: bool = False
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
         values = [
@@ -205,7 +206,14 @@ class MLPSyncBatchInfo:
             )
         tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
         if self.recovery_epochs is not None:
-            self.recovery_epochs = tuple(tp_info[:, 7:9].max(dim=0).values.tolist())
+            recovery_values = tp_info[:, 7:9]
+            self.recovery_epochs = tuple(recovery_values.max(dim=0).values.tolist())
+            pause_epoch = self.recovery_epochs[1]
+            active = tp_active_ranks[:num_ranks_in_tp_info] != 0
+            self.recovery_pause_consensus = bool(
+                pause_epoch
+                and torch.all(recovery_values[active, 1] == pause_epoch).item()
+            )
 
         tp0_info = global_info_tensor[:, 0, :]
         self.tp0_info = tp0_info
@@ -258,7 +266,7 @@ def prepare_mlp_sync_batch_raw(
     offload_tags: set[str],
     dwdp: bool = False,
     recovery_epochs: Optional[tuple[int, int]] = None,
-    on_recovery_boundary: Optional[Callable[[tuple[int, int]], bool]] = None,
+    on_recovery_boundary: Optional[Callable[[tuple[int, int], bool], bool]] = None,
 ):
     # Check if other DP workers have running batches
     if (
@@ -363,25 +371,14 @@ def prepare_mlp_sync_batch_raw(
             on_recovery_boundary is not None
             and mlp_sync_info.recovery_epochs is not None
             and any(mlp_sync_info.recovery_epochs)
-            and on_recovery_boundary(mlp_sync_info.recovery_epochs)
-        ):
-            # 切换前的任务量来自旧成员组。保留已选批次，用新成员组重新交换一次；
-            # 新成员从空闲循环参加同一次交换，之后再执行模型。
-            return prepare_mlp_sync_batch_raw(
-                local_batch,
-                dp_size=dp_size,
-                attn_tp_size=attn_tp_size,
-                attn_cp_size=attn_cp_size,
-                tp_group=tp_group,
-                get_idle_batch=get_idle_batch,
-                disable_cuda_graph=disable_cuda_graph,
-                require_mlp_tp_gather=require_mlp_tp_gather,
-                disable_overlap_schedule=disable_overlap_schedule,
-                offload_tags=offload_tags,
-                dwdp=dwdp,
-                recovery_epochs=(0, 0),
-                on_recovery_boundary=on_recovery_boundary,
+            and on_recovery_boundary(
+                mlp_sync_info.recovery_epochs,
+                mlp_sync_info.recovery_pause_consensus,
             )
+        ):
+            # 所有成员都已转到暂停等待路径，真实批次保留在Scheduler中。
+            # 此处停止执行；控制面随后发安装和恢复命令。
+            return None
 
     # Decide whether to emit idle batch
     if skip_all_gather:
@@ -432,7 +429,7 @@ class SchedulerDPAttnAdapter:
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
     get_recovery_epochs: Optional[Callable[[], tuple[int, int]]] = None
-    on_recovery_boundary: Optional[Callable[[tuple[int, int]], bool]] = None
+    on_recovery_boundary: Optional[Callable[[tuple[int, int], bool], bool]] = None
 
     def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
         return prepare_mlp_sync_batch_raw(

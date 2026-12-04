@@ -89,16 +89,18 @@ class TestInbandMLP(CustomTestCase):
         self.ns["get_npu_ft_communication"] = lambda: self.comm
         self.ns["all_gather_into_tensor_with_timeout"] = self.gather
         self.remote_epochs = (0, 0)
+        self.remote_num_tokens = None
 
     def gather(self, output, local, **kwargs):
         self.calls.append((kwargs["group"], local.clone()))
         rows = local.repeat(len(self.comm.active_original_ranks), 1)
         if local.numel() == 9:
-            rows[:, -2:] = 0
             rows[-1, -2:] = torch.tensor(self.remote_epochs)
+        if self.remote_num_tokens is not None:
+            rows[-1, :2] = self.remote_num_tokens
         output.copy_(rows.flatten())
 
-    def run_raw(self, epochs, callback):
+    def run_raw(self, epochs, callback, *, pause_pending=False):
         mode = SimpleNamespace(
             is_prebuilt=lambda: False,
             is_idle=lambda: False,
@@ -109,13 +111,14 @@ class TestInbandMLP(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=mode, batch_size=lambda: 2, reqs=[object()], kv=object()
         )
+        idle_batch = SimpleNamespace(global_num_tokens=None)
         result = self.ns["prepare_mlp_sync_batch_raw"](
-            batch,
+            None if pause_pending else batch,
             dp_size=4,
             attn_tp_size=1,
             attn_cp_size=1,
             tp_group=self.tp,
-            get_idle_batch=Mock(),
+            get_idle_batch=Mock(return_value=idle_batch),
             disable_cuda_graph=True,
             require_mlp_tp_gather=True,
             disable_overlap_schedule=True,
@@ -123,7 +126,7 @@ class TestInbandMLP(CustomTestCase):
             recovery_epochs=epochs,
             on_recovery_boundary=callback,
         )
-        self.assertIs(result, batch)
+        self.assertIs(result, idle_batch if pause_pending else batch)
         return result
 
     def test_healthy_step_has_one_collective_and_no_boundary_action(self):
@@ -143,28 +146,45 @@ class TestInbandMLP(CustomTestCase):
         self.remote_epochs = (2, 0)
         callback = Mock(return_value=False)
         self.run_raw((0, 0), callback)
-        callback.assert_called_once_with((2, 0))
+        callback.assert_called_once_with((2, 0), False)
         self.assertEqual(len(self.calls), 1)
 
-    def test_switch_preserves_selected_batch_and_refreshes_full_membership_before_forward(
-        self,
-    ):
+    def test_pause_without_consensus_runs_idle_and_does_not_switch(self):
+        self.remote_num_tokens = 2
+        callback = Mock(return_value=False)
+        batch = self.run_raw((0, 2), callback, pause_pending=True)
+        callback.assert_called_once_with((0, 2), False)
+        self.assertEqual(batch.global_num_tokens, [0, 0, 0, 2])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_all_survivors_pause_on_same_epoch_without_switching_groups(self):
         self.remote_epochs = (0, 2)
+        callback = Mock(return_value=True)
+        # 所有成员都已停止选择真实任务；这次交换只完成暂停，不重建组。
+        self.assertIsNone(
+            self.ns["prepare_mlp_sync_batch_raw"](
+                None,
+                dp_size=4,
+                attn_tp_size=1,
+                attn_cp_size=1,
+                tp_group=self.tp,
+                get_idle_batch=Mock(),
+                disable_cuda_graph=True,
+                require_mlp_tp_gather=True,
+                disable_overlap_schedule=True,
+                offload_tags=set(),
+                recovery_epochs=(0, 2),
+                on_recovery_boundary=callback,
+            )
+        )
+        callback.assert_called_once_with((0, 2), True)
+        self.assertEqual([x[0] for x in self.calls], ["old"])
 
-        def switch(epochs):
-            self.assertEqual(epochs, (0, 2))
-            self.comm.active_original_ranks = (0, 1, 2, 3)
-            self.comm.mlp_sync_group = "new"
-            self.tp.active_ranks_cpu.fill_(1)
-            self.remote_epochs = (0, 0)
-            return True
-
-        callback = Mock(side_effect=switch)
-        batch = self.run_raw((0, 0), callback)
-        self.assertEqual([x[0] for x in self.calls], ["old", "new"])
-        self.assertEqual(batch.global_num_tokens, [2, 2, 2, 2])
-        self.assertEqual(len(batch.reqs), 1)
-        callback.assert_called_once()
+    def test_different_pause_epochs_do_not_form_consensus(self):
+        self.remote_epochs = (0, 4)
+        callback = Mock(return_value=False)
+        self.run_raw((0, 2), callback)
+        callback.assert_called_once_with((0, 4), False)
 
 
 class TestSwitchBoundary(CustomTestCase):
@@ -181,171 +201,215 @@ class TestSwitchBoundary(CustomTestCase):
             ),
             _ft_candidate=SimpleNamespace(plan=SimpleNamespace(membership_epoch=2)),
             ipc_channels=Mock(),
+            running_batch=object(),
+            last_batch=object(),
         )
 
-    def test_survivor_switches_without_pausing_and_ack_is_after_health_check(self):
-        for local in (False, True):
-            with self.subTest(local=local):
-                scheduler = self.scheduler()
-                if local:
-                    scheduler._ft_pending_switch = FaultToleranceCommandReqInput(
-                        request_id="switch",
-                        command="recover_switch",
-                        target_ranks=[0],
-                        membership_epoch=2,
-                    )
-                comm = SimpleNamespace(generation=1)
-                order = []
-
-                def install(*args):
-                    self.assertFalse(scheduler._engine_paused)
-                    comm.generation = 2
-                    order.append("install")
-
-                def validate(*args):
-                    self.assertFalse(scheduler._engine_paused)
-                    self.assertEqual(
-                        scheduler.ipc_channels.send_to_tokenizer.send_output.call_count,
-                        0,
-                    )
-                    order.append("health")
-
-                with (
-                    patch(
-                        "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                        return_value=comm,
-                    ),
-                    patch.object(recovery, "install_survivor", side_effect=install),
-                    patch.object(recovery, "validate_cohort", side_effect=validate),
-                ):
-                    self.assertTrue(recovery.apply_recovery_boundary(scheduler, (0, 2)))
-                self.assertEqual(order, ["install", "health"])
-                self.assertFalse(scheduler._engine_paused)
-                self.assertEqual(
-                    scheduler.ipc_channels.send_to_tokenizer.send_output.call_count,
-                    int(local),
-                )
-                self.assertEqual(recovery.recovery_epochs(scheduler), (0, 0))
-
-    def test_failed_health_check_never_acks_success_or_unfreezes_preparation(self):
-        scheduler = self.scheduler()
-        scheduler._ft_pending_switch = FaultToleranceCommandReqInput(
-            request_id="switch",
-            command="recover_switch",
+    def request(self, command="recover_pause", epoch=2):
+        return FaultToleranceCommandReqInput(
+            request_id=command,
+            command=command,
             target_ranks=[0],
-            membership_epoch=2,
+            membership_epoch=epoch,
+            active_mask=[True] * 4,
         )
-        with (
-            patch(
-                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                return_value=SimpleNamespace(generation=1),
+
+    def command(self, scheduler, request):
+        method = load_method(
+            "python/sglang/srt/managers/scheduler.py",
+            "Scheduler",
+            "_handle_npu_recovery_command",
+            {
+                "logger": logging.getLogger(__name__),
+                "FaultToleranceCommandReqOutput": FaultToleranceCommandReqOutput,
+            },
+        )
+        return method(scheduler, request)
+
+    def comm(self, generation=1):
+        return patch(
+            "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
+            return_value=SimpleNamespace(
+                generation=generation, timeout_sec=30, mlp_sync_group="cpu"
             ),
+        )
+
+    def test_pause_waits_for_all_peers_without_installing_or_acknowledging(self):
+        scheduler = self.scheduler()
+        scheduler._ft_pending_pause = self.request()
+        with self.comm(), patch.object(recovery, "install_survivor") as install:
+            self.assertFalse(recovery.apply_recovery_boundary(scheduler, (0, 2), False))
+        self.assertFalse(scheduler._engine_paused)
+        install.assert_not_called()
+        scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+        self.assertEqual(recovery.recovery_epochs(scheduler), (0, 2))
+
+    def test_consensus_only_pauses_and_acks_with_batches_and_old_group_retained(self):
+        scheduler = self.scheduler()
+        scheduler._ft_pending_pause = self.request()
+        running, last = scheduler.running_batch, scheduler.last_batch
+        with self.comm() as comm, patch.object(recovery, "install_survivor") as install:
+            self.assertTrue(recovery.apply_recovery_boundary(scheduler, (0, 2), True))
+        self.assertTrue(scheduler._engine_paused)
+        self.assertEqual(scheduler._ft_recovery_epoch, 2)
+        self.assertEqual(comm.return_value.generation, 1)
+        self.assertIs(scheduler.running_batch, running)
+        self.assertIs(scheduler.last_batch, last)
+        install.assert_not_called()
+        sender = scheduler.ipc_channels.send_to_tokenizer.send_output
+        sender.assert_called_once()
+        self.assertTrue(sender.call_args.args[0].success)
+        self.assertEqual(recovery.recovery_epochs(scheduler), (0, 0))
+
+    def test_consensus_requires_a_local_pause_request(self):
+        with self.comm(), self.assertRaisesRegex(ValueError, "matching local request"):
+            recovery.apply_recovery_boundary(self.scheduler(), (0, 2), True)
+
+    def test_pause_step_runs_idle_and_preserves_request_batches(self):
+        scheduler = self.scheduler()
+        scheduler._ft_pending_pause = self.request()
+        running, last = scheduler.running_batch, scheduler.last_batch
+        scheduler.get_next_batch_to_run = Mock()
+        idle = object()
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            prepare_mlp_sync_batch=Mock(return_value=idle)
+        )
+        scheduler.run_batch = Mock(return_value="idle-result")
+        scheduler.process_batch_result = Mock()
+        self.assertTrue(recovery.run_recovery_pause_step(scheduler))
+        scheduler.get_next_batch_to_run.assert_not_called()
+        scheduler.run_batch.assert_called_once_with(idle)
+        scheduler.process_batch_result.assert_called_once_with(idle, "idle-result")
+        self.assertIs(scheduler.running_batch, running)
+        self.assertIs(scheduler.last_batch, last)
+
+    def test_completed_pause_does_not_run_another_model_step(self):
+        scheduler = self.scheduler()
+        scheduler._ft_pending_pause = self.request()
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            prepare_mlp_sync_batch=Mock(return_value=None)
+        )
+        scheduler.run_batch = Mock()
+        self.assertTrue(recovery.run_recovery_pause_step(scheduler))
+        scheduler.run_batch.assert_not_called()
+        scheduler._engine_paused = True
+        self.assertFalse(recovery.run_recovery_pause_step(scheduler))
+
+    def test_switch_requires_completed_pause(self):
+        with self.assertRaisesRegex(ValueError, "matching completed pause"):
+            recovery.complete_recovery_switch(
+                self.scheduler(), self.request("recover_switch"), survivor=True
+            )
+
+    def test_health_check_does_not_resume_or_unfreeze_before_resume_command(self):
+        scheduler = self.scheduler()
+        scheduler._engine_paused = True
+        scheduler._ft_recovery_epoch = 2
+        with (
+            patch.object(recovery, "install_survivor"),
+            patch.object(recovery, "validate_cohort"),
+        ):
+            recovery.complete_recovery_switch(
+                scheduler, self.request("recover_switch"), survivor=True
+            )
+        self.assertTrue(scheduler._engine_paused)
+        self.assertTrue(scheduler._ft_recovery_validated)
+        self.assertTrue(scheduler.tp_worker.model_runner._npu_ft_preparing)
+
+    def test_failed_health_check_preserves_pause_and_does_not_ack_success(self):
+        scheduler = self.scheduler()
+        scheduler._engine_paused = True
+        scheduler._ft_recovery_epoch = 2
+        with (
+            self.comm(),
             patch.object(recovery, "install_survivor"),
             patch.object(
                 recovery, "validate_cohort", side_effect=RuntimeError("bad HCCL")
             ),
-            self.assertRaisesRegex(RuntimeError, "bad HCCL"),
         ):
-            recovery.apply_recovery_boundary(scheduler, (0, 2))
-        sender = scheduler.ipc_channels.send_to_tokenizer.send_output
-        sender.assert_called_once()
-        self.assertFalse(sender.call_args.args[0].success)
-        self.assertTrue(scheduler.tp_worker.model_runner._npu_ft_preparing)
+            result = self.command(scheduler, self.request("recover_switch"))
+        self.assertFalse(result.success)
+        self.assertTrue(scheduler._engine_paused)
+        self.assertFalse(getattr(scheduler, "_ft_recovery_validated", False))
 
-    def test_joiner_waits_in_validation_then_joins_scheduling(self):
+    def test_joiner_validates_in_standby_without_resuming_early(self):
         scheduler = self.scheduler()
         scheduler.server_args._npu_ft_recovery = {"plan": {"membership_epoch": 2}}
         scheduler._engine_paused = True
-        method = load_method(
-            "python/sglang/srt/managers/scheduler.py",
-            "Scheduler",
-            "_handle_npu_recovery_command",
-            {
-                "logger": logging.getLogger(__name__),
-                "FaultToleranceCommandReqOutput": FaultToleranceCommandReqOutput,
-            },
-        )
+        scheduler._ft_recovery_epoch = 2
         with (
-            patch(
-                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                return_value=SimpleNamespace(generation=2),
-            ),
+            self.comm(2),
             patch.object(recovery, "install_survivor") as install,
             patch.object(recovery, "validate_cohort") as validate,
         ):
-            result = method(
-                scheduler,
-                FaultToleranceCommandReqInput(
-                    request_id="switch",
-                    command="recover_switch",
-                    target_ranks=[0],
-                    membership_epoch=2,
-                ),
+            self.assertTrue(
+                self.command(scheduler, self.request("recover_switch")).success
             )
-        self.assertTrue(result.success)
-        self.assertFalse(scheduler._engine_paused)
+        self.assertTrue(scheduler._engine_paused)
         validate.assert_called_once()
         install.assert_not_called()
 
-    def test_late_switch_after_prepare_abort_is_rejected_without_pausing(self):
+    def test_late_pause_after_abort_is_rejected(self):
         scheduler = self.scheduler()
-        method = load_method(
-            "python/sglang/srt/managers/scheduler.py",
-            "Scheduler",
-            "_handle_npu_recovery_command",
-            {
-                "logger": logging.getLogger(__name__),
-                "FaultToleranceCommandReqOutput": FaultToleranceCommandReqOutput,
-            },
-        )
         with (
-            patch(
-                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                return_value=SimpleNamespace(generation=1),
-            ),
+            self.comm(),
             patch.object(recovery, "poll_survivor", side_effect=ValueError("aborted")),
         ):
-            result = method(
-                scheduler,
-                FaultToleranceCommandReqInput(
-                    request_id="late",
-                    command="recover_switch",
-                    target_ranks=[0],
-                    membership_epoch=2,
-                ),
-            )
+            result = self.command(scheduler, self.request())
         self.assertFalse(result.success)
         self.assertFalse(scheduler._engine_paused)
         self.assertEqual(recovery.recovery_epochs(scheduler), (0, 0))
 
-    def test_ready_survivor_records_switch_without_pausing_or_acknowledging_early(self):
+    def test_ready_member_records_pause_without_acknowledging_early(self):
         scheduler = self.scheduler()
-        method = load_method(
-            "python/sglang/srt/managers/scheduler.py",
-            "Scheduler",
-            "_handle_npu_recovery_command",
-            {
-                "logger": logging.getLogger(__name__),
-                "FaultToleranceCommandReqOutput": FaultToleranceCommandReqOutput,
-            },
-        )
-        request = FaultToleranceCommandReqInput(
-            request_id="switch",
-            command="recover_switch",
-            target_ranks=[0],
-            membership_epoch=2,
-        )
-        with (
-            patch(
-                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                return_value=SimpleNamespace(generation=1),
-            ),
-            patch.object(recovery, "poll_survivor", return_value="ready"),
-        ):
-            self.assertIsNone(method(scheduler, request))
+        with self.comm(), patch.object(recovery, "poll_survivor", return_value="ready"):
+            self.assertIsNone(self.command(scheduler, self.request()))
         self.assertFalse(scheduler._engine_paused)
         self.assertEqual(recovery.recovery_epochs(scheduler), (0, 2))
         scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+
+    def test_resume_waits_for_barrier_and_duplicate_does_not_repeat_barrier(self):
+        scheduler = self.scheduler()
+        scheduler._engine_paused = True
+        scheduler._ft_recovery_epoch = 2
+        scheduler._ft_recovery_validated = True
+
+        def wait(**kwargs):
+            self.assertTrue(scheduler._engine_paused)
+            self.assertTrue(scheduler.tp_worker.model_runner._npu_ft_preparing)
+            return True
+
+        with self.comm(2), patch.object(recovery.dist, "barrier") as barrier:
+            barrier.return_value.wait.side_effect = wait
+            recovery.resume_recovery(scheduler, self.request("recover_resume"))
+            recovery.resume_recovery(scheduler, self.request("recover_resume"))
+        barrier.assert_called_once()
+        self.assertFalse(scheduler._engine_paused)
+        self.assertFalse(scheduler.tp_worker.model_runner._npu_ft_preparing)
+        self.assertEqual(scheduler._ft_recovery_resumed_epoch, 2)
+
+    def test_resume_timeout_or_unvalidated_epoch_keeps_pause(self):
+        for valid in (True, False):
+            scheduler = self.scheduler()
+            scheduler._engine_paused = True
+            scheduler._ft_recovery_epoch = 2
+            scheduler._ft_recovery_validated = valid
+            with self.comm(2), patch.object(recovery.dist, "barrier") as barrier:
+                barrier.return_value.wait.return_value = False
+                with self.assertRaises((ValueError, TimeoutError)):
+                    recovery.resume_recovery(scheduler, self.request("recover_resume"))
+                if not valid:
+                    barrier.assert_not_called()
+            self.assertTrue(scheduler._engine_paused)
+
+    def test_duplicate_pause_after_resume_does_not_pause_again(self):
+        scheduler = self.scheduler()
+        scheduler._ft_recovery_epoch = 2
+        scheduler._ft_recovery_resumed_epoch = 2
+        with self.comm(2), patch.object(recovery, "poll_survivor") as poll:
+            self.assertTrue(recovery.request_recovery_pause(scheduler, self.request()))
+        poll.assert_not_called()
+        self.assertFalse(scheduler._engine_paused)
 
 
 class TestSwitchFailure(unittest.IsolatedAsyncioTestCase, CustomTestCase):

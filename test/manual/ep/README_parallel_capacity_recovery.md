@@ -1,6 +1,6 @@
 # 原 rank 并行容量恢复：实现与验收
 
-本分支让存活成员继续服务、新成员同时准备，最后在已有MLP同步点内完成切换。当前版本不设置存活Scheduler暂停标志，不增加独立的逐步通信，也不增加首次启动就绪屏障。准备和切换期间均接收请求；已有请求保留批次和KV。**本轮边界内切换尚未NPU验证；历史e0035fc79e的专项2/2及整组6/6，覆盖的是前一版显式暂停链路。**
+本分支让存活成员继续服务、新成员同时准备；准备完成后，采用与 vLLM 相同的暂停、提交、恢复顺序。先收到暂停申请的成员保留真实批次，以空批次继续参加通信；原有 MLP 交换确认所有存活成员申请同一轮暂停后，才设置暂停标志并回复 ACK。控制面随后安装候选组、执行健康检查、发布路由，再同步恢复四卡调度。正常推理不增加独立的逐步通信，也不增加首次启动就绪屏障。准备及切换期间继续接收新请求，最终暂停期间请求排队。**本轮两阶段暂停尚未 NPU 验证；历史 e0035fc79e 的专项 2/2 和整组 6/6 覆盖的是旧版独立逐步同步。**
 
 代码起点为 `10334c884d75160b54c743b3eee304fed0ff993e`，分支为 `parallel-capacity-recovery`。独立 worktree 位于原仓库的 `.cache/codex-worktrees/parallel-capacity-recovery`。原工作区和请求续推分支未切换；本实现不依赖请求续推。
 
@@ -10,8 +10,8 @@
 |---|---|---|
 | HTTP、TokenizerManager、FT manager | `ft_operation_in_progress` 一置位就拒绝新接入 | 准备和切换只锁控制操作，健康成员仍接单；路由提交前新请求仍发往原存活成员 |
 | `manager._apply_recover` | 先等前端请求结束，再用 `recover_check_idle` 检查全部 Scheduler 队列、批次和延迟 KV 释放 | 补卡不再调用排空。原排空工具和故障收尾保留，原请求记录也保留，但派发版本改为已提交的成员版本 |
-| Scheduler | 收到 `recover_pause` 后立即暂停、同步设备并丢弃在途窗口 | 把准备/切换轮次附在已有MLP任务量交换中，在该调用内安装候选组、验证并继续；不设置存活成员暂停标志 |
-| `prepare_survivor` | 安装默认组、WORLD/TP/EP 组、专家映射和成员状态，然后等新成员 loaded | 只保存快照，后台构造候选组和等待 loaded；由边界内切换调用 `install_survivor` 安装 |
+| Scheduler | 收到 `recover_pause` 后立即暂停、同步设备并丢弃在途窗口 | 暂停轮次附在已有 MLP 任务量交换中；早收到申请者跑空批次，全员同轮次后暂停并保留原请求/KV；安装、恢复由后续命令推进 |
+| `prepare_survivor` | 安装默认组、WORLD/TP/EP 组、专家映射和成员状态，然后等新成员 loaded | 只保存快照，后台构造候选组和等待 loaded；全员暂停后由 `recover_switch` 调用 `install_survivor` 安装 |
 | DPC / 新成员 | DPC 异步拉进程，但新成员在加载模型前需要存活成员参加建组 | 存活成员后台参加候选组构造，新成员随后按快照加载模型。现有跳过启动种子广播、内存 all-reduce、加载后 barrier 的路径继续使用 |
 | ModelRunner / MC2 | 暂停后才完成加载、建组、验证 | 加载移到准备阶段；通信域预热、MC2 buffer更换和全员试跑留在最终边界内切换 |
 
@@ -28,9 +28,9 @@
 | 专家快照和候选映射 | 存活 Scheduler 在同一执行间隙构造，保持物理槽位不动 | 不暂停后续推理，但这段 CPU/设备元数据工作会占用执行间隙 |
 | 候选 Gloo/HCCL 组对象创建 | 每个存活成员后台线程设定本地 NPU；不执行设备 collective、不查询 HCCL 域名、不安装默认组、不建 MC2 buffer | 代码上安排在推理期间；目标后端是否会争用设备或长时间持有 Python 解释器锁、阻止前台线程运行，仍需实测 |
 | 专家负载均衡 | 准备开始后暂停自动重排，直到提交或准备取消 | 推理继续；暂时不迁移专家。分层重排配置会在启动时被恢复配置检查拒绝 |
-| WORLD/TP/EP、默认组、active mask、专家路由表切换 | 存活成员从已有MLP交换读到同一切换轮次，先同步设备，再安装候选对象 | 切换调用内等待，不进入暂停循环 |
+| WORLD/TP/EP、默认组、active mask、专家路由表切换 | manager 收齐全员暂停 ACK 后，向存活成员和新成员发 `recover_switch` | 存活成员已经停止真实执行；安装期间保持暂停 |
 | HCCL 首次 all-reduce、MC2 buffer 创建、模型试跑 | 候选对象安装后，全员参加；健康门要求有限 logits | 切换调用内等待 |
-| 继续执行、发布路由 | 全员健康后继续MLP同步；manager收齐switch ACK，再发布新成员路由 | 切换期间仍接收请求，已经选中的批次会保留 |
+| 继续执行、发布路由 | manager 收齐全员健康 ACK 后发布路由，再发 `recover_resume`；所有成员通过新组屏障后继续调度 | 请求/KV 保留，暂停期间新请求排队；恢复时不会单个成员提前执行 |
 
 新成员仍会参加候选组构造，但存活成员的后台线程也会参加，不再形成“新成员等启动 collective、存活成员只等 loaded”的互等。新成员复用启动器随机种子；NPU eager runner 的本地初始化不提前执行全员模型预热。执行图、调度 overlap 和 PD 继续受现有配置门禁限制。
 
@@ -42,9 +42,9 @@
 
 每次尝试分配新 `membership_epoch`，即使取消也不复用。快照、组名、loaded 键都带该轮次。请求记录使用单独的 `serving_membership_epoch`，只有缩容或补卡提交后才更新；准备期间新接收的请求不会被标成候选成员版本。命令 ACK 还由独立 request_id 区分。存活成员会拒绝旧轮次或已取消的 prepare/poll/abort；DPC 只停止取消消息所指轮次的新进程。迟到的旧命令不会暂停当前健康成员。
 
-已有MLP同步每轮交换任务量。本版在开启恢复时附带两个int64轮次（准备、切换），载荷由7个字段变成9个字段，正常步骤仍只有原来那一次collective。任一成员收到准备消息，所有成员在同一次交换后保存快照并冻结专家重排；任一成员收到switch消息，全员在该调用里安装、验证并继续。
+已有 MLP 同步每轮交换任务量。本版在开启恢复时附带两个 int64 轮次（准备、暂停），载荷由 7 个字段变成 9 个字段，正常步骤仍只有原来那一次 collective。准备消息可以由一个成员传播；暂停共识要求每个存活成员都报告相同的非零暂停轮次。早收到 `recover_pause` 的成员保留 `running_batch`、`last_batch`，不再选择真实批次，以空批次配合其他成员执行。全员申请后，在同一次 MLP 交换结束处同步设备、设置暂停标志、回复暂停 ACK；该调用不安装候选组。
 
-切换前选中的批次不丢弃。由于旧MLP结果来自三卡，安装后必须重新用四卡交换一次任务量；回归成员通过健康检查后，从空闲循环参加这次交换。额外一次交换只发生在切换步骤。存活成员始终不设置暂停标志，但组安装、HCCL预热和模型试跑仍会阻塞下一次执行，不能称零停顿。首次启动新增barrier及独立恢复轮次all_gather已删除。正常步骤载荷增加16字节，实际吞吐/延迟仍需同环境测量。
+控制顺序为 `recover_pause`（旧存活成员）→ `recover_switch`（全部成员）→ 发布路由 → `recover_resume`（全部成员）。健康检查成功也不提前解除暂停；恢复命令中的一次新组屏障保证所有成员都收到恢复命令，之后才各自参加正常 MLP 交换和模型执行。重复的同轮恢复命令不会再参加一次屏障，旧轮次命令会被拒绝。原请求、真实批次和 KV 均保留，不需要切换时递归追加 MLP 交换。正常步骤增加 16 字节载荷，最终仍有同步、安装和预热等待，实际吞吐/延迟需同环境测量。
 
 最终切换不调用丢弃请求、retract、flush cache 或前端重试。全员试跑使用保留的 KV 位置 0，并临时保存、改写、还原请求表第 0 行的首位置，避免把一个真实请求的首 KV 当作试跑上下文。源码的页分配器从页 1 开始分配；本机检查覆盖了试跑成功、失败时的请求表还原，真实 NPU KV 与数值一致性仍待验收。切换后已有请求继续留在原 rank，新请求在路由提交后才可发给补回的 rank。恢复本身不主动触发重算；正常调度若因 KV 内存压力发生 retract（释放部分请求的 KV、以后重新计算），需要从服务日志单独统计，不能只凭 length 结束断言完全没有重算。
 
@@ -54,7 +54,7 @@
 | 构造线程还在 C++ 内等待 | Python 不强制杀线程。先保留句柄、等待构造退出，再销毁候选组；期间继续服务，但拒绝再次准备，避免累积资源 |
 | 候选组销毁失败 | 记录错误并保留所有权，不宣布清理成功；再次准备会被拒绝，需要保留日志排查 |
 | 准备期间存活成员又故障 | 旧方案失效，取消候选资源，保留真实故障状态；按原有 scale_down 流程处理新故障，不能承诺故障中的请求继续成功 |
-| 已开始边界内安装组、验证或发布路由后失败／取消 | 走原有停止服务路径。部分成员可能已换组，不能默认可以回滚到三卡；不返回“恢复成功” |
+| 暂停协调开始后，任一暂停/安装/恢复失败或操作取消 | 停止服务并保留错误；不返回恢复成功。即使尚未安装，也不自动尝试分布式撤销暂停；部分成员已换组时更不能默认退回三卡 |
 | 已提交后再次故障 | 属于新故障，由现有故障检测和缩容流程处理；不回滚上一轮提交 |
 
 `params.drain_timeout` 为兼容旧调用仍做正数检查，本分支不再按它等待请求排空。原有 `drain` 实验只适用于旧串行基线；本分支验收使用新增 `parallel` 模式，`all` 也已改为包含该模式。
@@ -65,10 +65,13 @@
 
 - [async_llm.py](https://github.com/vllm-project/vllm/blob/d1ad1088bc63d5320689b06ba36fc5ae0564361f/vllm/v1/engine/async_llm.py)：外层先 prepare，再 commit；提交失败不直接宣布恢复调度。
 - [core_client.py](https://github.com/vllm-project/vllm/blob/d1ad1088bc63d5320689b06ba36fc5ae0564361f/vllm/v1/engine/core_client.py)：新成员启动和存活成员准备同时进行，最后 pause、commit、resume，保留 cache。
+- [core.py](https://github.com/vllm-project/vllm/blob/d1ad1088bc63d5320689b06ba36fc5ae0564361f/vllm/v1/engine/core.py)：先收到暂停申请的成员标记本地暂停，但继续执行包含空步骤的集合通信；`sync_dp_state` 只有发现暂停数等于DP规模时才返回全员暂停共识。
 - [elastic_state.py](https://github.com/vllm-project/vllm/blob/d1ad1088bc63d5320689b06ba36fc5ae0564361f/vllm/distributed/elastic_ep/elastic_state.py)：用独立状态推进后台准备，不阻塞正常调度循环等待整个准备函数。
 - [elastic_execute.py](https://github.com/vllm-project/vllm/blob/d1ad1088bc63d5320689b06ba36fc5ae0564361f/vllm/distributed/elastic_ep/elastic_execute.py)：standby 组和活动组分别保存，暂停后再替换；部分后端也把预热留在 commit。
 
-本实现复用的是两阶段顺序和独立候选对象。没有照搬 CUDA stream、NCCL/NIXL 权重传输或 GPU 图重捕。原 rank 恢复时存活物理专家槽位不变，新成员直接按快照从本地 checkpoint 加载，不需要存活设备传输全部权重。NPU的设备通信预热留在边界内切换。指定vLLM在commit时仍显式pause_scheduler，能复用MoE内核时用keep保留请求/缓存，否则wait排空运行请求。本轮按用户要求试验SGLang边界内切换，不能把它描述成vLLM本来就没有暂停。
+本实现复用的是两阶段顺序、空步骤参与集合通信、全员暂停共识和独立候选对象。差别是把暂停标志与共识并入SGLang已有的MLP任务量交换，不恢复旧版独立的每步恢复同步。没有照搬 CUDA stream、NCCL/NIXL 权重传输或 GPU 图重捕。原 rank 恢复时存活物理专家槽位不变，新成员直接按快照从本地 checkpoint 加载，不需要存活设备传输全部权重。NPU的设备通信预热留在边界内切换。指定vLLM在commit时仍显式pause_scheduler，能复用MoE内核时用keep保留请求/缓存，否则wait排空运行请求；本版保留原批次和KV，但不能据此宣称真实请求全程无停顿。
+
+vLLM 的 DP 结束状态同步默认每 16 步检查，首步也检查；SGLang 的 MLP 任务量原本每步就需要交换。本版沿用 SGLang 的已有频率，不额外创建一套按 16 步运行的同步，也不增加每步通信次数。恢复时的组预热、健康试跑和恢复屏障仍是额外工作，只在最终切换执行。
 
 ## 5. 本机检查与实机证据分开记录
 
@@ -76,7 +79,7 @@
 
 本机真实 Gloo 多进程探针完成 4→3→4，存活 PID 不变、补回 rank 的 PID 改变，求和 10→7→10。该探针范围只有候选组，不包含后台模型加载、MC2 或真实请求 KV。
 
-2026-12-03 的边界内切换版本另完成171项隔离CPU回归。新增真实CPU Gloo进程实验中，原rank1退出、替代进程后台准备时，每个存活进程完成79次原有MLP交换；切换时只追加一次新成员组的任务量交换，随后四个进程继续执行。存活进程PID不变、暂停标志始终为false，选中的批次及模拟KV对象保留。该实验替代了NPU安装与健康检查，只证明CPU通信顺序和控制状态；尚未证明本版真实模型推理、HCCL、KV数值或切换耗时。
+2026-12-03 早期边界内版本的 171 项 CPU 回归与 Gloo 结果只属于旧实现。2026-12-04 本轮两阶段暂停通过 183 项隔离 CPU 回归；真实 CPU Gloo 4→3→4 实验中，三个存活进程各在准备期间执行 77 步。rank0 早申请暂停，执行 6 个空批次；rank2 随后执行 3 个空批次；rank3 最后申请后全员暂停。安装和健康检查完成后仍保持暂停；故意让 rank3 晚 0.6 秒收到恢复命令，其他成员在新组屏障等待约 0.605 秒，无人提前执行。随后四个进程各执行 5 步，存活 PID 和模拟请求/KV 保留。该实验没有执行 NPU 模型、HCCL 或真实 KV，不能作为实机性能和数值证据。
 
 历史 `3060ee7955` 的用户 NPU 记录证明串行单轮恢复，不能当成本轮并行恢复证据。初版交付时没有可用 NPU 连接；随后用户通过交接仓库回传了实机结果，见第 8 节。
 
@@ -93,6 +96,8 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
   test/registered/unit/fault_tolerance/test_manager.py \
   test/registered/unit/fault_tolerance/test_controller.py \
   test/registered/unit/fault_tolerance/test_scheduler_control.py \
+  test/registered/unit/fault_tolerance/test_npu_ft_reliability.py \
+  test/registered/unit/fault_tolerance/test_ft_worker_delivery.py \
   test/registered/unit/fault_tolerance/test_npu_ft_bench.py -q
 ```
 
@@ -162,7 +167,7 @@ rg -n 'NPU FT prepare started|NPU FT switch started|NPU FT switch boundary|NPU F
   "$RUN_DIR/parallel-1/server/server.log"
 ```
 
-`prepare_sec` 从发出准备到全部 ready；`switch_sec` 从发出switch到全部健康ACK和路由确认，包含边界协调、安装、预热和试跑；`total_sec` 是两者之和。每个Scheduler在切换函数内的执行等待，需用boundary started/completed日志及SSE最大输出间隔核对。准备期间吞吐仅计入最终正常完成请求在该窗口收到的 token；接入探针与主负载分别保存，P95 首 token 和平均每 token 时延也分别统计。日志观察器约有 50ms 轮询误差，SSE 单调时钟分辨率约 10ms。
+`prepare_sec` 从发出准备到全部 ready；`switch_sec` 从开始暂停协调到全员恢复 ACK，包含 `pause_coord_sec`（暂停协调）、`commit_sec`（安装和健康检查）、`resume_sec`（路由发布及同步恢复）；`total_sec` 为准备与切换之和。这些值由控制面计时，不能把 `commit_sec` 当成每个成员的完整暂停时间。每个成员从 `pause consensus reached` 到 `scheduling resumed` 的日志时间及 SSE 最大输出间隔用于核对实际等待。准备吞吐只计最终正常完成请求在该窗口收到的 token；接入探针和主负载分别统计，日志观察器有约 50ms 轮询误差。
 
 ## 7. 准备期间再次退出：独立故障用例
 

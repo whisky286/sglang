@@ -31,4 +31,4 @@ def parallel_summary($prepare; $switch; $committed; $load; $probes; $long; $reco
   end) + {
     timings:($recover.recovery_timings // null),
     long_request:$long,
-    note:"日志观察有约50ms轮询误差；switch_sec包含边界内安装、试跑及路由确认，执行等待需核对各rank边界日志和SSE间隔；未命中切换探针时接入结果为null。"};
+    note:"日志观察有约50ms轮询误差；switch_sec包含暂停协调、安装试跑、路由及同步恢复，执行等待需核对各rank边界日志和SSE间隔；未命中切换探针时接入结果为null。"};

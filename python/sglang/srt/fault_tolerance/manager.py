@@ -428,6 +428,15 @@ class FaultToleranceManager:
             prepared - started,
         )
         await self._send_command_collect(
+            command="recover_pause",
+            target_ranks=survivors,
+            timeout_sec=timeout,
+            membership_epoch=epoch,
+        )
+        paused = time.monotonic()
+        if st.has_incident() or self._recovery_exited_ranks:
+            raise RuntimeError("membership fault during NPU pause coordination")
+        await self._send_command_collect(
             command="recover_switch",
             target_ranks=list(range(st.dp_size)),
             timeout_sec=timeout,
@@ -436,9 +445,19 @@ class FaultToleranceManager:
         )
         if st.has_incident() or self._recovery_exited_ranks:
             raise RuntimeError("membership fault during NPU recovery switch")
+        validated = time.monotonic()
         await self._publish_route_dp_mask(target, timeout)
         if st.has_incident() or self._recovery_exited_ranks:
             raise RuntimeError("membership fault during NPU route publication")
+        logger.info("NPU FT routes published epoch=%s; scheduling paused", epoch)
+        await self._send_command_collect(
+            command="recover_resume",
+            target_ranks=list(range(st.dp_size)),
+            timeout_sec=timeout,
+            membership_epoch=epoch,
+        )
+        if st.has_incident() or self._recovery_exited_ranks:
+            raise RuntimeError("membership fault during NPU scheduling resume")
         self._process_event_floor_epoch = st.membership_epoch
         self._recovering_epoch = None
         self._recovering_phase = None
@@ -447,6 +466,9 @@ class FaultToleranceManager:
             "prepare_sec": prepared - started,
             "switch_sec": finished - prepared,
             "total_sec": finished - started,
+            "pause_coord_sec": paused - prepared,
+            "commit_sec": validated - paused,
+            "resume_sec": finished - validated,
         }
         logger.info("NPU FT recovery committed epoch=%s timings=%s", epoch, timings)
         body = st.finish_recover(ranks)
@@ -669,7 +691,7 @@ class FaultToleranceManager:
         pending = PendingFTCommand(
             target_ranks=targets,
             future=self.event_loop.create_future(),
-            fail_fast=command == "recover_switch",
+            fail_fast=command in ("recover_pause", "recover_switch", "recover_resume"),
         )
         self._pending_commands[request_id] = pending
         req = FaultToleranceCommandReqInput(

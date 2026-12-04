@@ -38,6 +38,31 @@ def request(command, epoch=2):
 
 
 class TestParallelControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
+    async def test_pause_or_resume_failure_stops_service_without_claiming_rollback(self):
+        for stage in ("recover_pause", "recover_resume"):
+            with self.subTest(stage=stage):
+                manager = make_manager()
+
+                async def command(**kw):
+                    if kw["command"] == stage:
+                        raise RuntimeError("member failed")
+                    return set(kw["target_ranks"])
+
+                manager._send_command_collect = AsyncMock(side_effect=command)
+                manager._publish_route_dp_mask = AsyncMock()
+                manager._failstop = Mock(side_effect=RuntimeError("fail-stop"))
+                with self.assertRaisesRegex(RuntimeError, "fail-stop"):
+                    await manager.apply(
+                        {"instruction": "recover", "params": {"ranks": [2]}}
+                    )
+                self.assertEqual(manager._recovering_phase, "failed")
+                self.assertTrue(manager.should_reject_admission())
+                self.assertFalse(manager.state.expected_dp_mask[2])
+                self.assertEqual(
+                    manager._publish_route_dp_mask.await_count,
+                    int(stage == "recover_resume"),
+                )
+
     async def test_prepare_accepts_requests_and_switch_keeps_existing_requests(self):
         manager = make_manager()
         manager.state.serving_membership_epoch = 1
@@ -85,7 +110,9 @@ class TestParallelControl(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             [
                 "recover_prepare",
                 "recover_poll",
+                "recover_pause",
                 "recover_switch",
+                "recover_resume",
             ],
         )
         self.assertGreaterEqual(
@@ -379,6 +406,7 @@ class TestParallelRuntime(CustomTestCase):
         ):
             for command in (
                 "recover_prepare",
+                "recover_pause",
                 "recover_switch",
                 "recover_abort",
             ):

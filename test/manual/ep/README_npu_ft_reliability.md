@@ -4,7 +4,7 @@
 
 本轮实机确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
 
-当前试验版改为边界内切换：恢复轮次附带在已有MLP任务量交换中，正常步骤仍一次collective；存活Scheduler不设置暂停标志，准备及切换都保持接入。切换期间组安装/预热仍会阻塞下一次模型执行，不能称零停顿。为旧独立同步添加的首次启动barrier已删除。**当前试验版只有本机CPU和Gloo检查，不能沿用e0035fc79e的6/6结论。**
+当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**本轮只有 CPU 和真实 CPU Gloo 证据，未 NPU 验证，不能沿用 e0035fc79e 的 6/6 结论。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
@@ -64,9 +64,9 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两次都需要旧 recover=503、second-scale-down=200、rank 0/3 PID和启动时间不变、候选清理完成、两卡真实生成成功。只收到503不算通过。失败时查看 `FT command sent` 与各 rank 的 `FT command received`；已收到缩容后，再沿 `device recovery started/completed`、`mapping applied`、`health gate completed` 定位。保留完整 server.log，不能靠延长超时宣布通过。
 
-## 边界内切换的复验
+## 两阶段暂停的复验
 
-运行两轮完整验收，覆盖多个独立启动及同服务三轮恢复；任一失败立即停止并保留现场。切换日志应出现四个rank的 `switch boundary completed ... scheduler not paused`，脚本按本轮epoch逐一检查；存活成员started日志的scheduler_paused应为False，新成员独立准备时允许为True。旧的initial cohort waiting/ready和独立recover_pause/install/validate/commit阶段已删除。
+运行两轮完整验收，覆盖多个独立启动及同服务三轮恢复，任一失败保留现场。脚本按本轮 epoch 检查：三个存活 rank 都有 `pause consensus reached`；四个 rank 的 `switch boundary started` 都为 scheduler_paused=True，均有 `switch validated ... scheduling paused` 和 `scheduling resumed`。还应核对 FT 命令日志的 pause ACK→switch ACK→路由→resume ACK 顺序；首次启动新增 barrier 和独立逐步恢复同步均未恢复。
 
 ```bash
 cd /home/hww/projects/sglang &&
@@ -80,10 +80,10 @@ FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
 FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
 bash test/manual/ep/run_npu_ft_bench.sh reliability \
   --case all --repeat-cycles 3 --rounds 2 \
-  --output "artifacts/npu_ft/reliability-inband-$(date +%Y%m%d-%H%M%S)"
+  --output "artifacts/npu_ft/reliability-dp-pause-$(date +%Y%m%d-%H%M%S)"
 ```
 
-预期12/12通过，并保留各服务完整日志和脚本检查的PID/请求结果。normal摘要新增switch_probes_sent和switch_admission_pass：命中切换窗口的探针必须HTTP200，未命中则为null，不把它说成已验证切换接入。switch_sec指整个边界内切换控制耗时，模型实际等待还需看SSE间隔。已有成功只覆盖单模型、单机、指定故障rank与关闭图/overlap的配置；重复启动通过也不能证明所有环境不再出现通信超时。
+预期 12/12 通过，并保留完整 server.log、PID、请求和 SSE 结果。normal 摘要的 switch_probes_sent / switch_admission_pass 只评价命中切换窗口的探针：HTTP 200 才通过，未采到为 null。switch_sec 包括暂停协调、安装/验证、路由及恢复；新增 pause_coord_sec、commit_sec、resume_sec 可拆开看。实际请求停顿仍需对照各 rank 暂停/恢复日志和 SSE 间隔，不以控制面单个阶段代替。
 
 ## 先单独检查同一服务多轮
 
