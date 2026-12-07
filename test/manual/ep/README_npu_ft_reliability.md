@@ -4,17 +4,23 @@
 
 本轮实机确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
 
-当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**本轮只有 CPU 和真实 CPU Gloo 证据，未 NPU 验证，不能沿用 e0035fc79e 的 6/6 结论。**
+当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**2026-12-07 回传确认 05830c2672 的 normal 在暂停共识处超时失败；当前成员范围修复只有本机证据，尚未 NPU 复验，不能沿用旧版通过结论。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
 ## 一次运行六个场景
 
-在已更新 `parallel-capacity-recovery` 分支的 NPU 仓库根目录、原 sglang-ft/CANN 环境执行。沿用最新实机的可见设备4–7，端口31000和这些设备必须可用；脚本发现端口已有服务会报错，不会停止其他服务。
+在已更新 `parallel-capacity-recovery` 分支的 NPU 仓库根目录、原 sglang-ft/CANN 环境执行。沿用 2026-12-07 实机的可见设备8–11，端口31000和这些设备必须可用；脚本发现端口已有服务会报错，不会停止其他服务。
 
 ```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -49,10 +55,13 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 ```bash
 cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
 git switch parallel-capacity-recovery &&
 git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -64,16 +73,45 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 两次都需要旧 recover=503、second-scale-down=200、rank 0/3 PID和启动时间不变、候选清理完成、两卡真实生成成功。只收到503不算通过。失败时查看 `FT command sent` 与各 rank 的 `FT command received`；已收到缩容后，再沿 `device recovery started/completed`、`mapping applied`、`health gate completed` 定位。保留完整 server.log，不能靠延长超时宣布通过。
 
+## 2026-12-07 暂停成员范围修复的复验
+
+05830c2672 在准备约 29.34 秒完成后，三个存活成员均收到暂停申请，但直到控制超时也没有 pause consensus。相同设备和环境下 e0035fc79e 的 normal 通过。暂停投票原来依赖任务量表和原 TP mask，会把预留槽位或已移除成员算进来；本次直接检查实际通信组返回的数据。新增日志打印 members、dp_size、attn_tp_size、attn_cp_size、tp_mask_rows，用于确认现场布局。报告提出的“16 槽位”没有运行时形状记录，不能当成已测量事实。
+
+先单独运行 normal，成功后再运行下面完整两轮。沿用这轮实机可用的 8–11 卡和网卡；不改超时，不自动重试 recover：
+
+```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case normal --rounds 1 \
+  --output "artifacts/npu_ft/reliability-membership-normal-$(date +%Y%m%d-%H%M%S)"
+```
+
+需要三个存活成员暂停共识、四成员暂停中的安装验证、路由发布和全员恢复；仅收到暂停申请或仅有 HTTP 200 不算通过。回传整个目录，包含完整 server.log、版本、环境、SSE、请求和 PID。修复前失败材料及 A/B 对照固定在 [handoff 报告](https://github.com/whisky286/sglang-handoff/blob/f34a8cabc438049c6e4c1bd3adae573e9886f434/validation/2026-12-07-inband-pause-consensus/REPORT.md)。
+
 ## 两阶段暂停的复验
 
 运行两轮完整验收，覆盖多个独立启动及同服务三轮恢复，任一失败保留现场。脚本按本轮 epoch 检查：三个存活 rank 都有 `pause consensus reached`；四个 rank 的 `switch boundary started` 都为 scheduler_paused=True，均有 `switch validated ... scheduling paused` 和 `scheduling resumed`。还应核对 FT 命令日志的 pause ACK→switch ACK→路由→resume ACK 顺序；首次启动新增 barrier 和独立逐步恢复同步均未恢复。
 
 ```bash
 cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
 git switch parallel-capacity-recovery &&
 git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -88,8 +126,14 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 ## 先单独检查同一服务多轮
 
 ```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 FT_REQUEST_TIMEOUT=900 \

@@ -100,7 +100,7 @@ class TestInbandMLP(CustomTestCase):
             rows[-1, :2] = self.remote_num_tokens
         output.copy_(rows.flatten())
 
-    def run_raw(self, epochs, callback, *, pause_pending=False):
+    def run_raw(self, epochs, callback, *, pause_pending=False, attn_tp_size=1):
         mode = SimpleNamespace(
             is_prebuilt=lambda: False,
             is_idle=lambda: False,
@@ -115,7 +115,7 @@ class TestInbandMLP(CustomTestCase):
         result = self.ns["prepare_mlp_sync_batch_raw"](
             None if pause_pending else batch,
             dp_size=4,
-            attn_tp_size=1,
+            attn_tp_size=attn_tp_size,
             attn_cp_size=1,
             tp_group=self.tp,
             get_idle_batch=Mock(return_value=idle_batch),
@@ -185,6 +185,34 @@ class TestInbandMLP(CustomTestCase):
         callback = Mock(return_value=False)
         self.run_raw((0, 2), callback)
         callback.assert_called_once_with((0, 4), False)
+
+    def test_pause_consensus_uses_gathered_members_not_padded_slots_or_tp_mask(self):
+        for attn_tp_size, mask in (
+            (4, [1, 0, 1, 1]),  # 16个任务量槽位，实际只有3个存活成员。
+            (1, [1, 1, 1, 1]),  # 原TP组仍含已移除成员。
+            (1, [1, 1, 0, 1]),  # 旧mask还可能隐藏真正参加交换的成员。
+        ):
+            for remote_epoch in (0, 2, 4):
+                with self.subTest(
+                    attn_tp_size=attn_tp_size, mask=mask, remote_epoch=remote_epoch
+                ):
+                    self.tp.active_ranks_cpu = torch.tensor(mask)
+                    self.remote_epochs = (0, remote_epoch)
+                    callback = Mock(return_value=False)
+                    self.calls.clear()
+                    self.run_raw((0, 2), callback, attn_tp_size=attn_tp_size)
+                    callback.assert_called_once_with(
+                        (0, max(2, remote_epoch)), remote_epoch == 2
+                    )
+                    self.assertEqual(len(self.calls), 1)
+
+    def test_gathered_prepare_marker_is_not_lost_when_tp_mask_is_stale(self):
+        self.comm.active_original_ranks = (0, 3)
+        self.tp.active_ranks_cpu = torch.tensor([1, 0, 0, 0])
+        self.remote_epochs = (4, 0)
+        callback = Mock(return_value=False)
+        self.run_raw((0, 0), callback)
+        callback.assert_called_once_with((4, 0), False)
 
 
 class TestSwitchBoundary(CustomTestCase):

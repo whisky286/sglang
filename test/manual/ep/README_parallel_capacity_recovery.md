@@ -1,6 +1,6 @@
 # 原 rank 并行容量恢复：实现与验收
 
-本分支让存活成员继续服务、新成员同时准备；准备完成后，采用与 vLLM 相同的暂停、提交、恢复顺序。先收到暂停申请的成员保留真实批次，以空批次继续参加通信；原有 MLP 交换确认所有存活成员申请同一轮暂停后，才设置暂停标志并回复 ACK。控制面随后安装候选组、执行健康检查、发布路由，再同步恢复四卡调度。正常推理不增加独立的逐步通信，也不增加首次启动就绪屏障。准备及切换期间继续接收新请求，最终暂停期间请求排队。**本轮两阶段暂停尚未 NPU 验证；历史 e0035fc79e 的专项 2/2 和整组 6/6 覆盖的是旧版独立逐步同步。**
+本分支让存活成员继续服务、新成员同时准备；准备完成后，采用与 vLLM 相同的暂停、提交、恢复顺序。先收到暂停申请的成员保留真实批次，以空批次继续参加通信；原有 MLP 交换确认所有存活成员申请同一轮暂停后，才设置暂停标志并回复 ACK。控制面随后安装候选组、执行健康检查、发布路由，再同步恢复四卡调度。正常推理不增加独立的逐步通信，也不增加首次启动就绪屏障。准备及切换期间继续接收新请求，最终暂停期间请求排队。**2026-12-07 回传确认 05830c2672 在暂停共识处超时失败；当前成员范围修复尚未 NPU 复验。历史 e0035fc79e 的通过不能代替本版验收。**
 
 代码起点为 `10334c884d75160b54c743b3eee304fed0ff993e`，分支为 `parallel-capacity-recovery`。独立 worktree 位于原仓库的 `.cache/codex-worktrees/parallel-capacity-recovery`。原工作区和请求续推分支未切换；本实现不依赖请求续推。
 
@@ -42,7 +42,7 @@
 
 每次尝试分配新 `membership_epoch`，即使取消也不复用。快照、组名、loaded 键都带该轮次。请求记录使用单独的 `serving_membership_epoch`，只有缩容或补卡提交后才更新；准备期间新接收的请求不会被标成候选成员版本。命令 ACK 还由独立 request_id 区分。存活成员会拒绝旧轮次或已取消的 prepare/poll/abort；DPC 只停止取消消息所指轮次的新进程。迟到的旧命令不会暂停当前健康成员。
 
-已有 MLP 同步每轮交换任务量。本版在开启恢复时附带两个 int64 轮次（准备、暂停），载荷由 7 个字段变成 9 个字段，正常步骤仍只有原来那一次 collective。准备消息可以由一个成员传播；暂停共识要求每个存活成员都报告相同的非零暂停轮次。早收到 `recover_pause` 的成员保留 `running_batch`、`last_batch`，不再选择真实批次，以空批次配合其他成员执行。全员申请后，在同一次 MLP 交换结束处同步设备、设置暂停标志、回复暂停 ACK；该调用不安装候选组。
+已有 MLP 同步每轮交换任务量。本版在开启恢复时附带两个 int64 轮次（准备、暂停），载荷由 7 个字段变成 9 个字段，正常步骤仍只有原来那一次 collective。准备消息可以由一个成员传播；暂停共识要求每个存活成员都报告相同的非零暂停轮次。投票直接取本轮 Gloo 交换实际返回的成员数据，不从任务量预留槽位或原 TP 组 mask 推断成员。早收到 `recover_pause` 的成员保留 `running_batch`、`last_batch`，不再选择真实批次，以空批次配合其他成员执行。全员申请后，在同一次 MLP 交换结束处同步设备、设置暂停标志、回复暂停 ACK；该调用不安装候选组。
 
 控制顺序为 `recover_pause`（旧存活成员）→ `recover_switch`（全部成员）→ 发布路由 → `recover_resume`（全部成员）。健康检查成功也不提前解除暂停；恢复命令中的一次新组屏障保证所有成员都收到恢复命令，之后才各自参加正常 MLP 交换和模型执行。重复的同轮恢复命令不会再参加一次屏障，旧轮次命令会被拒绝。原请求、真实批次和 KV 均保留，不需要切换时递归追加 MLP 交换。正常步骤增加 16 字节载荷，最终仍有同步、安装和预热等待，实际吞吐/延迟需同环境测量。
 
@@ -81,6 +81,8 @@ vLLM 的 DP 结束状态同步默认每 16 步检查，首步也检查；SGLang 
 
 2026-12-03 早期边界内版本的 171 项 CPU 回归与 Gloo 结果只属于旧实现。2026-12-04 本轮两阶段暂停通过 183 项隔离 CPU 回归；真实 CPU Gloo 4→3→4 实验中，三个存活进程各在准备期间执行 77 步。rank0 早申请暂停，执行 6 个空批次；rank2 随后执行 3 个空批次；rank3 最后申请后全员暂停。安装和健康检查完成后仍保持暂停；故意让 rank3 晚 0.6 秒收到恢复命令，其他成员在新组屏障等待约 0.605 秒，无人提前执行。随后四个进程各执行 5 步，存活 PID 和模拟请求/KV 保留。该实验没有执行 NPU 模型、HCCL 或真实 KV，不能作为实机性能和数值证据。
 
+2026-12-07 成员范围修复完成 185 项 CPU 回归；新增测试先在旧代码复现空槽/旧 mask 导致的假等待及准备轮次丢失，再验证实际交换数据不会漏掉真实成员。真实 CPU Gloo 实验故意保留含故障成员的旧 TP mask，仍完成全员暂停、安装和同步恢复；该修复尚未 NPU 复验。当前完整环境及 normal 优先命令见[可靠性验收的成员范围复验](README_npu_ft_reliability.md#2026-12-07-暂停成员范围修复的复验)。
+
 历史 `3060ee7955` 的用户 NPU 记录证明串行单轮恢复，不能当成本轮并行恢复证据。初版交付时没有可用 NPU 连接；随后用户通过交接仓库回传了实机结果，见第 8 节。
 
 在已装好开发依赖的环境，运行本机/CPU 测试的完整命令：
@@ -109,7 +111,8 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -126,7 +129,8 @@ bash test/manual/ep/run_npu_ft_bench.sh parallel --rounds 1 --window 600 \
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -144,7 +148,8 @@ SERIAL_SOURCE="$PWD/.cache/npu-parallel-serial-baseline"
 git worktree add --detach "$SERIAL_SOURCE" 10334c884d75160b54c743b3eee304fed0ff993e
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
 FT_SERVING_SOURCE="$SERIAL_SOURCE" FT_EXPECT_PARALLEL=0 \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
@@ -175,7 +180,8 @@ rg -n 'NPU FT prepare started|NPU FT switch started|NPU FT switch boundary|NPU F
 
 ```bash
 MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \

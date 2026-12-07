@@ -507,12 +507,24 @@ def request_recovery_pause(scheduler, request):
         or getattr(scheduler, "_ft_recovery_resumed_epoch", None) == epoch
     ):
         return True
-    if epoch <= get_npu_ft_communication().generation:
+    comm = get_npu_ft_communication()
+    if epoch <= comm.generation:
         raise ValueError("stale NPU pause")
     if scheduler._engine_paused or poll_survivor(scheduler, request) != "ready":
         raise ValueError("NPU pause requires a serving member and ready candidate")
     scheduler._ft_pending_pause = request
-    logger.info("NPU FT pause requested epoch=%s rank=%s", epoch, scheduler.ps.dp_rank)
+    tp_mask = getattr(getattr(scheduler, "tp_group", None), "active_ranks_cpu", None)
+    logger.info(
+        "NPU FT pause requested epoch=%s rank=%s members=%s dp_size=%s "
+        "attn_tp_size=%s attn_cp_size=%s tp_mask_rows=%s",
+        epoch,
+        scheduler.ps.dp_rank,
+        getattr(comm, "active_original_ranks", None),
+        getattr(scheduler.server_args, "dp_size", None),
+        getattr(scheduler.ps, "attn_tp_size", None),
+        getattr(scheduler.ps, "attn_cp_size", None),
+        tp_mask.numel() if tp_mask is not None else None,
+    )
     return False
 
 

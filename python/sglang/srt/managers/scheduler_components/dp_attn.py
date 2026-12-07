@@ -206,13 +206,22 @@ class MLPSyncBatchInfo:
             )
         tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
         if self.recovery_epochs is not None:
-            recovery_values = tp_info[:, 7:9]
-            self.recovery_epochs = tuple(recovery_values.max(dim=0).values.tolist())
+            if npu_ft_comm is not None:
+                # 只统计本轮通信组实际返回的成员。任务量表可能有预留槽位，
+                # 原TP组mask也可能仍含已移除成员，均不能用于恢复投票。
+                recovery_values = gathered[:, 7:9]
+            else:
+                active = tp_active_ranks[:num_ranks_in_tp_info] != 0
+                recovery_values = tp_info[active, 7:9]
+            self.recovery_epochs = (
+                tuple(recovery_values.max(dim=0).values.tolist())
+                if recovery_values.shape[0]
+                else (0, 0)
+            )
             pause_epoch = self.recovery_epochs[1]
-            active = tp_active_ranks[:num_ranks_in_tp_info] != 0
             self.recovery_pause_consensus = bool(
                 pause_epoch
-                and torch.all(recovery_values[active, 1] == pause_epoch).item()
+                and torch.all(recovery_values[:, 1] == pause_epoch).item()
             )
 
         tp0_info = global_info_tensor[:, 0, :]
