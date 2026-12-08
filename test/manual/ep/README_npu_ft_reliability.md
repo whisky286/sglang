@@ -1,12 +1,35 @@
 # 并行容量恢复：一键可靠性验收
 
-这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`e0035fc79e` 已由用户回传 NPU 验证：survivor-fault两轮通过，随后完整六场景6/6通过。正常场景准备30.542秒、切换4.822秒，准备内27条新请求完成、输出521 token，1536-token长流正常跨切换。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/75ae755f6edbdf5aa0f21076d98caa6951ab4cf4/validation/2026-12-03-reliability-fix/REPORT.md)。
+**最新结果：12740d8aae 已由用户回传 NPU 全场景两轮 12/12 PASS，包含正常恢复、同服务三轮恢复和四类准备失败处理。**本机于 2026-12-08 核对固定 handoff 的 17 份材料及全部 12 个场景摘要；结果和证据范围见下节。
 
-本轮实机确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
+历史记录：这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`e0035fc79e` 已由用户回传 NPU 验证：survivor-fault两轮通过，随后完整六场景6/6通过。正常场景准备30.542秒、切换4.822秒，准备内27条新请求完成、输出521 token，1536-token长流正常跨切换。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/75ae755f6edbdf5aa0f21076d98caa6951ab4cf4/validation/2026-12-03-reliability-fix/REPORT.md)。
 
-当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**2026-12-07 回传确认 05830c2672 的 normal 在暂停共识处超时失败；当前成员范围修复只有本机证据，尚未 NPU 复验，不能沿用旧版通过结论。**
+2026-12-03 的旧版实机记录确认第二次缩容返回200，耗时0.30/0.29秒；rank0/3收到指令、完成设备恢复/映射/健康检查、清理候选资源并恢复两卡生成。旧版 `a3313f28aa` 的5/6及两次失败记录仍保留，旧现场没有DPC堆栈；这次通过支持控制发送/清理修复有效，不把所有507046归为同一根因。
+
+当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**05830c2672 的暂停共识失败保留为历史回归；当前成员范围修复 12740d8aae 已完成这套六场景两轮验收。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
+
+## 12740d8aae 实机复验：12/12 通过
+
+来源固定为 [handoff 8981da6d](https://github.com/whisky286/sglang-handoff/blob/8981da6d62c9afccfd1a43aeb90a0d8e0bfb81e3/validation/2026-12-07-inband-pause-consensus-fix/REPORT.md)，实机日期为 2026-12-07。本轮不是本机会话直接执行 NPU。根汇总 success=true、passed=expected=12，12 个 case 文件齐全，六个场景各两次；两个 repeat 各含同服务三轮、提交版本 2/4/6。
+
+| normal 摘要 | 第一轮 | 第二轮 |
+|---|---:|---:|
+| 准备时间 | 30.551 秒 | 29.586 秒 |
+| 整个最终切换 | 4.295 秒 | 4.800 秒 |
+| 其中暂停协调 | 0.132 秒 | 0.135 秒 |
+| 其中安装和健康检查 | 4.161 秒 | 4.664 秒 |
+| 其中路由及同步恢复 | 0.0018 秒 | 0.0017 秒 |
+| 准备内完成的新请求 | 27 | 26 |
+| 准备内输出 token | 523 | 496 |
+| 准备内探针 P95 延迟 | 0.27 秒 | 0.28 秒 |
+
+两个 normal 都有 overlap_pass、switch_admission_observed、switch_admission_pass、long_spans_switch 为 true。结合被测版本的验收检查，支持准备期间继续输出并完成新请求、存活 Scheduler 不重启、长请求正常跨切换及新成员接单。回传的 normal 是删减摘要，未附完整 server.log、SSE、PID 快照和各成员暂停时刻，不能独立重算逐 token 时间线、证明 KV 数值一致或完全没有重算。
+
+8 份现有恢复计时（2 个 normal、6 个 repeat cycle）里，暂停协调为 0.126–0.142 秒，整个切换为 4.295–4.865 秒，主要时间仍在安装和健康检查。不能把 0.13 秒说成完整推理停顿。joiner-exit、timeout、cancel 两轮最终均恢复健康四卡、版本 3、调度开启；survivor-fault 两轮最终 rank0/3 healthy、rank1/2 dead，失效候选 epoch2 已清理，版本为 3。
+
+两个 repeat 的存活成员旧对象数均为 8→16→24，首末增加 16；allocated/reserved 首末差均为 0。资源释放问题没有解决，不能称零资源增长。运行环境仍为单机、DeepSeek-V2-Lite-Chat、设备8–11、关闭图及调度 overlap；runtime-env 记录 HCCL_SOCKET_IFNAME=lo，与前一轮 enp209s0f3 不同，且未附本轮 launch-command，不能据此作严格同环境性能对比。当前复现命令保留前轮已确认的网卡设置，重测前应核对实际启动环境。
 
 ## 一次运行六个场景
 
@@ -77,7 +100,7 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 05830c2672 在准备约 29.34 秒完成后，三个存活成员均收到暂停申请，但直到控制超时也没有 pause consensus。相同设备和环境下 e0035fc79e 的 normal 通过。暂停投票原来依赖任务量表和原 TP mask，会把预留槽位或已移除成员算进来；本次直接检查实际通信组返回的数据。新增日志打印 members、dp_size、attn_tp_size、attn_cp_size、tp_mask_rows，用于确认现场布局。报告提出的“16 槽位”没有运行时形状记录，不能当成已测量事实。
 
-先单独运行 normal，成功后再运行下面完整两轮。沿用这轮实机可用的 8–11 卡和网卡；不改超时，不自动重试 recover：
+成员范围修复已完成完整两轮。需要单独复现 normal 时使用下面命令；沿用 8–11 卡及前轮已确认的网卡，不改超时，不自动重试 recover：
 
 ```bash
 cd /home/hww/projects/sglang &&
