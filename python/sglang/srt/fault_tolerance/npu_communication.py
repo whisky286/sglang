@@ -13,6 +13,7 @@ from sglang.srt.eplb.process_group_context import (
     EPLBProcessGroupContext,
     set_eplb_process_group_context,
 )
+from sglang.srt.fault_tolerance.npu_group_lifecycle import npu_group_lifecycle_lock
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,8 @@ class NpuFTCommunication:
                 retained.append(group)
                 continue
             try:
-                dist.destroy_process_group(group)
+                with npu_group_lifecycle_lock():
+                    dist.destroy_process_group(group)
             except Exception as exc:
                 errors.append(str(exc))
                 retained.append(group)
@@ -113,14 +115,15 @@ class NpuFTCommunication:
         from sglang.srt.distributed.parallel_state import get_moe_ep_group
         from sglang.srt.utils import init_custom_process_group
 
-        mlp_sync_group = init_custom_process_group(
-            backend="gloo",
-            store=PrefixStore(f"{prefix}/mlp-sync", self.store),
-            timeout=timeout,
-            world_size=len(active_ranks),
-            rank=compact_rank,
-            group_name=f"npu_ft_mlp_sync_{membership}_{generation}",
-        )
+        with npu_group_lifecycle_lock():
+            mlp_sync_group = init_custom_process_group(
+                backend="gloo",
+                store=PrefixStore(f"{prefix}/mlp-sync", self.store),
+                timeout=timeout,
+                world_size=len(active_ranks),
+                rank=compact_rank,
+                group_name=f"npu_ft_mlp_sync_{membership}_{generation}",
+            )
         original_eplb_device_group = get_moe_ep_group().device_group
         dist.barrier(group=mlp_sync_group)
         old_mlp_sync_group = self.mlp_sync_group
@@ -135,10 +138,7 @@ class NpuFTCommunication:
                 control_group_uses_cpu=True,
             )
         )
-        if (
-            old_mlp_sync_group is not None
-            and old_mlp_sync_group is not mlp_sync_group
-        ):
+        if old_mlp_sync_group is not None and old_mlp_sync_group is not mlp_sync_group:
             self.retired_gloo_groups.append(old_mlp_sync_group)
         self._cleanup_replaced_mlp_groups()
         logger.info(

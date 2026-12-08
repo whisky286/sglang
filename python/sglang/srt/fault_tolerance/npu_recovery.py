@@ -23,6 +23,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from sglang.srt.fault_tolerance.npu_group_lifecycle import npu_group_lifecycle_lock
 from sglang.srt.fault_tolerance.recovery import RankRecoveryPlan
 
 logger = logging.getLogger(__name__)
@@ -126,29 +127,34 @@ class RecoveryGroups:
         if key not in self.groups:
             suffix = f"{role}/{'-'.join(map(str, ranks))}/{backend}"
             prefix = f"{self.plan.store_prefix}/restore/{suffix}"
-            pg = init_custom_process_group(
-                backend=backend,
-                store=dist.PrefixStore(prefix, self.store),
-                timeout=timedelta(seconds=self.timeout_sec),
-                world_size=len(ranks),
-                rank=ranks.index(self.rank),
-                group_name=prefix.replace("/", "_"),
-            )
-            # c10d object collectives interpret src/dst as original global ranks.
-            _world.pg_group_ranks[pg] = {
-                rank: index for index, rank in enumerate(ranks)
-            }
-            self.groups[key] = pg
+            with npu_group_lifecycle_lock():
+                # 等锁期间本轮可能已取消；不再向登记表加入迟到的候选组。
+                if self.cancelled.is_set():
+                    raise RuntimeError("NPU preparation cancelled")
+                pg = init_custom_process_group(
+                    backend=backend,
+                    store=dist.PrefixStore(prefix, self.store),
+                    timeout=timedelta(seconds=self.timeout_sec),
+                    world_size=len(ranks),
+                    rank=ranks.index(self.rank),
+                    group_name=prefix.replace("/", "_"),
+                )
+                # c10d 的对象通信使用原始全局 rank 作为 src/dst。
+                _world.pg_group_ranks[pg] = {
+                    rank: index for index, rank in enumerate(ranks)
+                }
+                self.groups[key] = pg
         return self.groups[key]
 
     def install_default(self):
         from torch.distributed.distributed_c10d import _update_default_pg, _world
 
-        if _world.default_pg is not None:
-            self.retire_group(_world.default_pg, "hccl")
-        _update_default_pg(
-            self.group("default", self.plan.active_original_ranks, "hccl")
-        )
+        with npu_group_lifecycle_lock():
+            if _world.default_pg is not None:
+                self.retire_group(_world.default_pg, "hccl")
+            _update_default_pg(
+                self.group("default", self.plan.active_original_ranks, "hccl")
+            )
 
     def snapshot(self):
         key = f"{self.plan.store_prefix}/snapshot"
@@ -239,9 +245,12 @@ def cleanup_retired_resources(scheduler):
         comm.retired_gloo_groups.clear()
     stats = _cleanup_stats(comm)
     protected = _live_group_ids(context)
-    destroy_hccl = os.getenv(
-        "SGLANG_NPU_FT_DESTROY_RETIRED_HCCL", "0"
-    ).lower() in ("1", "true", "yes", "on")
+    destroy_hccl = os.getenv("SGLANG_NPU_FT_DESTROY_RETIRED_HCCL", "0").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     errors = []
     seen = set()
 
@@ -274,7 +283,8 @@ def cleanup_retired_resources(scheduler):
                     continue
                 if backend == "gloo" or (backend == "hccl" and destroy_hccl):
                     try:
-                        dist.destroy_process_group(group)
+                        with npu_group_lifecycle_lock():
+                            dist.destroy_process_group(group)
                     except Exception as exc:
                         errors.append(f"{backend} group: {exc}")
                         continue
@@ -299,7 +309,8 @@ def cleanup_retired_resources(scheduler):
                 retained.append(item)
             elif backend == "gloo" or (backend == "hccl" and destroy_hccl):
                 try:
-                    dist.destroy_process_group(item)
+                    with npu_group_lifecycle_lock():
+                        dist.destroy_process_group(item)
                 except Exception as exc:
                     errors.append(f"{backend} group: {exc}")
                     retained.append(item)
@@ -608,8 +619,10 @@ def abort_survivor(scheduler, request):
             # 不销毁当前服务组，也不强制取消尚未返回的 C++ 构造函数。
             for key in reversed(list(context.groups)):
                 group = context.groups[key]
-                dist.destroy_process_group(group)
-                del context.groups[key]
+                # 等构造线程结束的 future.result 在锁外；设备恢复可先完成。
+                with npu_group_lifecycle_lock():
+                    dist.destroy_process_group(group)
+                    del context.groups[key]
             scheduler._ft_candidate_metadata = None
             scheduler._ft_candidate_source_map = None
             done.set()

@@ -1941,16 +1941,29 @@ class ModelRunner:
     def recover_npu_device_for_fault_tolerance_scale_down(self) -> None:
         import torch_npu
 
+        from sglang.srt.fault_tolerance.npu_group_lifecycle import (
+            npu_group_lifecycle_lock,
+        )
+
         device_id = self.gpu_id
         torch.npu.set_device(torch.device("npu", device_id))
-        torch_npu.npu.stop_device(device_id)
-        torch_npu.npu.restart_device(device_id)
-        torch_npu.distributed.reinit_process_group(None, False)
-        torch.npu.synchronize()
+        # stop_device 和 reinit 会遍历全局通信组；后台清理不能同时删表项。
+        wait_started = time.monotonic()
+        with npu_group_lifecycle_lock():
+            logger.info(
+                "NPU FT device recovery acquired group lifecycle lock: "
+                "device=%s wait_sec=%.6f",
+                device_id,
+                time.monotonic() - wait_started,
+            )
+            torch_npu.npu.stop_device(device_id)
+            torch_npu.npu.restart_device(device_id)
+            torch_npu.distributed.reinit_process_group(None, False)
+            torch.npu.synchronize()
 
     def run_npu_fault_tolerance_dummy_batch(
         self, active_mask: list[bool]
-    ) -> "ModelRunnerOutput":
+    ) -> ModelRunnerOutput:
         return self.eager_runner.run_dummy_via_model_runner(
             batch_size=1,
             active_mask=active_mask,

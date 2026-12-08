@@ -26,12 +26,21 @@ rl_npu_process_memory() {
   [ -r "$file" ] || return 1
   awk -F'|' -v pid="$pid" '
     {
-      identity=$2
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", identity)
-      count=split(identity, fields, /[[:space:]]+/)
-      memory=$4
+      header=0
+      for (i=1; i<=NF; i++) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+        value=tolower($i)
+        if (value=="process id") {pid_col=i; header=1}
+        if (value=="process id in container") container_col=i
+        if (value ~ /^process memory[[:space:]]*\(mb\)$/) memory_col=i
+      }
+      if (header || !pid_col || !memory_col) next
+      # 按标题定位列，同时支持宿主 PID 和表格提供的容器 PID。
+      identity=$pid_col
+      container_pid=(container_col ? $container_col : "")
+      memory=$memory_col
       gsub(/[[:space:]]/, "", memory)
-      if (count > 0 && fields[count] == pid && memory ~ /^[0-9]+$/) {
+      if ((identity == pid || container_pid == pid) && memory ~ /^[0-9]+$/) {
         total += memory; found=1
       }
     }
@@ -77,6 +86,15 @@ rl_snapshot() {
         fd_count:$fds,process_hbm_bytes:$hbm}' >> "$CASE_DIR/$label-resources.jsonl"
   done < <(jq -c '.[]' "$CASE_DIR/$label-pids.json")
   jq -s 'sort_by(.rank)' "$CASE_DIR/$label-resources.jsonl" > "$CASE_DIR/$label-resources.json"
+}
+rl_require_resource_samples() {
+  local label=$1
+  jq -e 'length>0 and all(.[]; .rss_bytes!=null and .thread_count!=null and
+    .fd_count!=null and .process_hbm_bytes!=null)' \
+    "$CASE_DIR/$label-resources.json" >/dev/null || {
+      ft_fail "$label 资源采样不完整，保留现场；检查 proc 和 npu-smi 原始文件"
+      return 1
+    }
 }
 rl_wait_mask() {
   local mask=$1 deadline=$((SECONDS + STATUS_TIMEOUT))
@@ -187,6 +205,10 @@ rl_repeat() {
       ($events|map(select(.event=="recover_returned"))|first) as $end |
       $long[0].sent<$start.at and $long[0].ended>$end.at' >/dev/null
     rl_snapshot recovered
+    # 功能恢复成功不能替代资源验收；未知显存不算通过。
+    rl_require_resource_samples four
+    rl_require_resource_samples three
+    rl_require_resource_samples recovered
     jq -e 'all(.schedulers[]; .resource_cleanup_error==null and
       .retired_gloo_groups==0 and .retired_buffers==0)' \
       "$CASE_DIR/recovered-inspect.json" >/dev/null

@@ -206,7 +206,7 @@ CASE_DIR='{self.path}'
         ):
             with self.subTest(phase=phase, identity=identity):
                 result = self.shell(
-                    f'''
+                    f"""
 FAULT_RANK=1; PREPARE_EPOCH=2
 printf '[{{"rank":1,"pid":10,"start_ticks":"a"}}]' > "$CASE_DIR/pids-before.json"
 ft_schedulers() {{ printf '[{{"rank":1,"pid":20,"start_ticks":"b"}}]' > "$1"; }}
@@ -216,7 +216,7 @@ kill() {{ printf '%s\\n' "$*" > "$CASE_DIR/signal"; }}
 ft_event() {{ :; }}
 rm -f "$CASE_DIR/signal"
 rl_kill_member 1 joiner_killed
-''',
+""",
                     check=False,
                 )
                 self.assertEqual(result.returncode == 0, changed)
@@ -226,11 +226,11 @@ rl_kill_member 1 joiner_killed
         for state, success in (("cleaned", True), ("cleanup_failed", False)):
             with self.subTest(state=state):
                 result = self.shell(
-                    f'''
+                    f"""
 CLEANUP_TIMEOUT=2
 rl_inspect() {{ printf '{{"schedulers":{{"0":{{"candidate_state":"{state}","candidate_groups":0,"paused":false}}}}}}' > "$CASE_DIR/$1.json"; }}
 rl_wait_cleanup
-''',
+""",
                     check=False,
                 )
                 self.assertEqual(result.returncode == 0, success)
@@ -244,9 +244,7 @@ rl_wait_cleanup
 
     def test_repeat_starts_once_and_advances_all_cycles(self):
         source = bench_tests.TestNpuFtBench.driver_functions()
-        self.shell(
-            source
-            + """
+        self.shell(source + """
 REPEAT_CYCLES=3
 new_case() { CASE_DIR="$CASE_DIR/repeat"; mkdir -p "$CASE_DIR"; }
 server_start() { printf start >> "$CASE_DIR/starts"; SERVER_DIR="$CASE_DIR/server"; mkdir -p "$SERVER_DIR"; touch "$SERVER_DIR/server.log"; }
@@ -264,8 +262,7 @@ rl_snapshot() {
 }
 server_stop() { touch "$CASE_DIR/stopped"; }
 rl_repeat 1
-"""
-        )
+""")
         root = self.path / "repeat"
         self.assertEqual((root / "starts").read_text(), "start")
         result = json.loads((root / "summary.json").read_text())
@@ -280,34 +277,79 @@ rl_repeat 1
     def test_snapshot_preserves_raw_resources_and_rejects_reused_pid_identity(self):
         process = self.path / "proc" / "123"
         (process / "fd").mkdir(parents=True)
-        (process / "status").write_text("Name:\tscheduler\nVmRSS:\t 256 kB\nThreads:\t12\n")
+        (process / "status").write_text(
+            "Name:\tscheduler\nVmRSS:\t 256 kB\nThreads:\t12\n"
+        )
         (process / "stat").write_text(
             "123 (scheduler) S " + " ".join(["0"] * 18 + ["777"]) + "\n"
         )
         for index in range(3):
             (process / "fd" / str(index)).touch()
-        self.shell(
-            f'''
+        self.shell(f"""
 FT_PROC_ROOT="$CASE_DIR/proc"
 ft_schedulers() {{ printf '[{{"rank":0,"pid":123,"start_ticks":"777"}}]' > "$1"; }}
 rl_inspect() {{ printf '{{"schedulers":[]}}' > "$CASE_DIR/$1.json"; }}
-npu-smi() {{ printf '%s\\n' '| 8 0 123 | python | 2048 |'; }}
+npu-smi() {{ printf '%s\\n' '| NPU Chip | Process id | Process name | Process memory(MB) | Process id in container |' '| 4 0 | 123 | scheduler | 2048 | NA |'; }}
 rl_snapshot four
 ft_schedulers() {{ printf '[{{"rank":0,"pid":123,"start_ticks":"different"}}]' > "$1"; }}
 rl_snapshot stale
-'''
-        )
+""")
         sample = json.loads((self.path / "four-resources.json").read_text())[0]
         self.assertEqual(sample["rss_bytes"], 256 * 1024)
         self.assertEqual(sample["thread_count"], 12)
         self.assertEqual(sample["fd_count"], 3)
         self.assertEqual(sample["process_hbm_bytes"], 2048 * 1024 * 1024)
-        self.assertEqual((self.path / "four-resources" / "rank-0.status").is_file(), True)
+        self.assertEqual(
+            (self.path / "four-resources" / "rank-0.status").is_file(), True
+        )
         self.assertEqual((self.path / "four-resources" / "rank-0.stat").is_file(), True)
         self.assertIn("2048", (self.path / "four-npu-smi.txt").read_text())
         stale = json.loads((self.path / "stale-resources.json").read_text())[0]
         for key in ("rss_bytes", "thread_count", "fd_count", "process_hbm_bytes"):
             self.assertIsNone(stale[key])
+
+    def test_npu_memory_parser_uses_headers_and_sums_only_matching_process(self):
+        (self.path / "smi.txt").write_text(
+            "| Chip Phy-ID | Bus-Id | AICore(%) | Memory-Usage(MB) | HBM-Usage(MB) |\n"
+            "| 0 8 | 0000:8D:00.0 | 0 | 0/0 | 3120/65536 |\n"
+            "| NPU Chip | Process id | Process name | Process memory(MB) | Process id in container |\n"
+            "| 4 0 | 123 | scheduler | 2048 | 55 |\n"
+            "| 4 1 | 123 | scheduler | 1024 | 55 |\n"
+            "| 5 0 | 456 | other | 8192 | NA |\n"
+        )
+        for pid in ("123", "55"):
+            result = self.shell(f'rl_npu_process_memory "$CASE_DIR/smi.txt" {pid}')
+            self.assertEqual(result.stdout.strip(), "3072")
+        self.assertNotEqual(
+            self.shell(
+                'rl_npu_process_memory "$CASE_DIR/smi.txt" 999', check=False
+            ).returncode,
+            0,
+        )
+        (self.path / "unknown.txt").write_text("| 8 0 123 | python | 2048 |\n")
+        self.assertNotEqual(
+            self.shell(
+                'rl_npu_process_memory "$CASE_DIR/unknown.txt" 123', check=False
+            ).returncode,
+            0,
+        )
+
+    def test_resource_acceptance_rejects_unknown_hbm(self):
+        for hbm, succeeds in ((None, False), (2048, True)):
+            (self.path / "sample-resources.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "rss_bytes": 4096,
+                            "thread_count": 12,
+                            "fd_count": 27,
+                            "process_hbm_bytes": hbm,
+                        }
+                    ]
+                )
+            )
+            result = self.shell("rl_require_resource_samples sample", check=False)
+            self.assertEqual(result.returncode == 0, succeeds)
 
     def test_failed_prepare_modes_clean_before_retry_and_second_fault_shrinks(self):
         for mode, expected in (

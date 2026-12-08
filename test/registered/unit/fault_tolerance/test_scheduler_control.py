@@ -2,6 +2,7 @@ import ast
 import logging
 import os
 import sys
+import time
 import unittest
 from collections import deque
 from contextlib import nullcontext
@@ -104,7 +105,15 @@ def load_class_methods(path, class_name, method_names, namespace):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name in method_names
     ]
-    module = ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[]))
+    # 保留原模块的注解求值方式，隔离测试不应提前解析类型检查专用名称。
+    future_imports = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
+    module = ast.fix_missing_locations(
+        ast.Module(body=future_imports + methods, type_ignores=[])
+    )
     exec(compile(module, str(path), "exec"), namespace)
     return {name: namespace[name] for name in method_names}
 
@@ -254,6 +263,7 @@ class TestSchedulerFaultToleranceControl(unittest.TestCase):
             {
                 "logger": logging.getLogger(__name__),
                 "torch": cls.fake_torch,
+                "time": time,
             },
         )
         cls.recover_npu = staticmethod(

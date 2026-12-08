@@ -1,6 +1,8 @@
 # 并行容量恢复：一键可靠性验收
 
-**最新结果：12740d8aae 已由用户回传 NPU 全场景两轮 12/12 PASS，包含正常恢复、同服务三轮恢复和四类准备失败处理。**本机于 2026-12-08 核对固定 handoff 的 17 份材料及全部 12 个场景摘要；结果和证据范围见下节。
+**资源回收版另有回归：3a701cd52 在准备期间再次故障时失败；本次修复已通过本机检查，尚未 NPU 复验。**详情和完整命令见下一节。下文 12740d8aae 的 12/12 仍是历史功能基线，不能代表资源回收版已经通过。
+
+**历史功能基线：12740d8aae 已由用户回传 NPU 全场景两轮 12/12 PASS，包含正常恢复、同服务三轮恢复和四类准备失败处理。**本机于 2026-12-08 核对固定 handoff 的 17 份材料及全部 12 个场景摘要；结果和证据范围见“12740d8aae 实机复验”一节。
 
 历史记录：这套脚本把“同一服务连续恢复”和“准备中途失败”分开验收。`e0035fc79e` 已由用户回传 NPU 验证：survivor-fault两轮通过，随后完整六场景6/6通过。正常场景准备30.542秒、切换4.822秒，准备内27条新请求完成、输出521 token，1536-token长流正常跨切换。完整证据见[固定交接报告](https://github.com/whisky286/sglang-handoff/blob/75ae755f6edbdf5aa0f21076d98caa6951ab4cf4/validation/2026-12-03-reliability-fix/REPORT.md)。
 
@@ -9,6 +11,60 @@
 当前版本采用两阶段暂停：`recover_pause` 让早收到的存活成员保留真实批次、以空批次继续通信，原有 MLP 交换确认全员同轮次后才一致暂停；manager 收齐暂停 ACK 后发 `recover_switch`，全员验证后发布路由并发 `recover_resume`。恢复命令中的新组屏障防止单个成员提前执行。正常步骤不增加独立 collective，也不增加首次启动 barrier；准备与切换期间新请求仍可接入，最终暂停期间排队。**05830c2672 的暂停共识失败保留为历史回归；当前成员范围修复 12740d8aae 已完成这套六场景两轮验收。**
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
+
+## 2026-12-08 资源回收回归：修复待实机复验
+
+[handoff 54f514cb](https://github.com/whisky286/sglang-handoff/blob/54f514cb72c4e13aaba2a3c161c16e603de3345d/validation/2026-12-08-resource-cleanup-survivor-fault/REPORT.md)回传：3a701cd52 的 normal、repeat、joiner-exit、timeout、cancel 通过，survivor-fault 的第二次缩容失败。旧版 ae3a577c3 同机两轮通过。两份原始日志均显示，epoch 2 的后台候选清理在 epoch 3 的设备恢复期间完成；torch_npu.stop_device 遍历全局通信组登记表时，后台 destroy_process_group 删除表项，触发 dictionary changed size during iteration。
+
+缩容后清理旧 MLP 组本身在 stop/restart 之后顺序执行，单独把这一步后移不能解决后台候选清理的并发。本次用同一把进程内锁保护候选建组、销毁组、替换默认组和 stop/restart/reinit/synchronize。等待候选构造结果放在锁外；候选拿到锁后先检查取消标志，避免继续注册已失效轮次。正常推理不获取这把锁、不新增 collective。已经进入 C++ 的建组不能强行取消，故障恢复可能等待该次调用返回或建组超时；新增 acquired group lifecycle lock 日志记录等待秒数，实机等待成本尚未验证。
+
+旧采样器把 npu-smi 的 NPU/Chip 列当成 PID，把进程名列当成显存，因此本轮 process_hbm_growth_bytes 全为 null。本次按标题定位 PID、容器 PID 和 Process memory(MB)；在真实历史输出上可读到对应的55527MB。repeat 现在要求 four/three/recovered 三阶段的 RSS、线程、描述符和进程显存均可读；缺项保留原始文件并停止验收，不把未知显存记成0或资源通过。这个历史解析检查不是本轮 NPU 显存测量。
+
+先执行专项复验。以下沿用最新 handoff 的设备0–3、lo和1000MiB缓冲；不启用试验性旧 HCCL 销毁。脚本会拒绝占用中的31000端口，保留其他服务。
+
+```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+HCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo HCCL_BUFFSIZE=1000 \
+HCCL_OP_EXPANSION_MODE=AIV HCCL_EXEC_TIMEOUT=2 HCCL_EVENT_TIMEOUT=3 \
+SGLANG_HOST_IP=127.0.0.1 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=0 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case survivor-fault --rounds 2 \
+  --output "artifacts/npu_ft/resource-cleanup-lock-survivor-$(date +%Y%m%d-%H%M%S)"
+```
+
+专项预期两轮均恢复到rank0/3 healthy、rank1/2 dead、epoch3，候选清理完成，登记表遍历异常不再出现。然后运行完整验收，核对资源采样与计数：
+
+```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+HCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo HCCL_BUFFSIZE=1000 \
+HCCL_OP_EXPANSION_MODE=AIV HCCL_EXEC_TIMEOUT=2 HCCL_EVENT_TIMEOUT=3 \
+SGLANG_HOST_IP=127.0.0.1 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=0 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case all --repeat-cycles 3 --rounds 2 \
+  --output "artifacts/npu_ft/resource-cleanup-lock-all-$(date +%Y%m%d-%H%M%S)"
+```
+
+完整验收预期12/12，repeat的退休Gloo/Buffer为0、无清理错误，显存采样不再全为null。HCCL仍按默认保留，因此不要求退休HCCL归零，也不把12/12称为物理内存零增长。回传完整目录，保留各阶段资源原件、server.log、SSE、PID和启动命令；同时核对锁等待、准备/切换时间和首末资源增量。本轮只有本机CPU检查，不能宣称NPU暂停或内存已改善。
 
 ## 12740d8aae 实机复验：12/12 通过
 
