@@ -1,6 +1,6 @@
 # 并行容量恢复：一键可靠性验收
 
-**最新回传：2c9c328d0e 的 survivor-fault 专项2/2通过，六类场景各两轮已覆盖（含补跑）。**Gloo/Buffer回收检查通过；HCCL仍默认保留，rank2/3从首轮到第三轮的进程显存各增加约12.1GiB。功能通过不代表资源零增长，详见下一节。
+**最新回传：0405deed93（业务代码同2c9c328d0e）的旧HCCL保留／销毁对照各三轮通过。**同口径首轮恢复后到末轮，保留组rank2/3各增加12355MiB，销毁组各减少12114MiB；原始npu-smi确认本轮约6.03GiB/次的持续增长消失。销毁组未见清理错误，但最终显存低于基线、rank间不均衡，且只覆盖repeat；完整六场景回归前默认仍保留旧HCCL，详见下一节。
 
 **历史功能基线：12740d8aae 已由用户回传 NPU 全场景两轮 12/12 PASS，包含正常恢复、同服务三轮恢复和四类准备失败处理。**本机于 2026-12-08 核对固定 handoff 的 17 份材料及全部 12 个场景摘要；结果和证据范围见“12740d8aae 实机复验”一节。
 
@@ -12,7 +12,26 @@
 
 运行入口仍是 `run_npu_ft_bench.sh`，新增 `reliability` 模式，不依赖 Python 验收脚本。服务启动入口保留 `python -m sglang.launch_server`。
 
-## 2026-12-09 来源报告：锁修复通过，HCCL显存增长仍需处理
+## 2026-12-09 来源报告：旧HCCL销毁消除了本轮持续增长
+
+内部验证方提交[固定handoff 16df6ace](https://github.com/whisky286/sglang-handoff/blob/16df6ace08d36f4a9824b42c574f4b60adb71516/validation/2026-12-09-hccl-retain-destroy-compare/REPORT.md)，被测HEAD为0405deed9339148faa7f3a22aa72f8f725c60f37，tracked差异为空，业务代码同2c9c328d0e。本机下载并解开七份证据分卷，核对归档SHA256为`9616b66dc4a273f32155a4c25d3fb134e85b64643b04bef1bc658009a83cde9e`，归档内两份repeat摘要与顶层文件逐字节一致；本机没有直接执行NPU或模型。
+
+两组使用相同设备0–3、lo、1000MiB HCCL缓冲、模型和负载，独立启动服务并各跑三轮repeat，均1/1 PASS。原始npu-smi的进程显存如下，单位为MiB；rank2与rank3数值相同：
+
+| 恢复完成后 | 保留rank0 | 保留rank2/3 | 销毁rank0 | 销毁rank2/3 |
+|---|---:|---:|---:|---:|
+| cycle1，epoch2 | 31053 | 33033 | 29047 | 29025 |
+| cycle2，epoch4 | 31105 | 39212 | 23054 | 23032 |
+| cycle3，epoch6 | 31156 | 45388 | 16932 | 16911 |
+| 首轮到末轮增量 | +103 | +12355 | -12115 | -12114 |
+
+因此，在“首轮恢复后到第三轮恢复后”的相同口径下，保留组rank2/3跨两次新增恢复平均约6.033GiB/次，销毁组不再持续增长。若从首轮恢复前four阶段比较，销毁组rank2/3是26056→16911MiB，减少9145MiB；这是另一时间窗口，不能与上面的12114MiB混写。rank1每轮换PID，不参与同进程增量。
+
+销毁组每轮退休/保留HCCL均为0，累计销毁4/8/12，清理错误为null，完整日志未出现`HcclCommDestroy`；保留组退休HCCL为4/8/12。保留组存活rank线程首末各+24，销毁组为0；两组FD均不增长。故障注入仍有预期的507046和Traceback，不能写成整份日志无错误。
+
+六条跨恢复长请求均HTTP 200、normal、512 token、curl和collector退出码0。整个切换保留组4.360–4.677秒、销毁组4.478–5.006秒；本轮不是严格性能对照。销毁组末轮存活rank约16911–16932MiB，新rank1为30388MiB，且最终值低于初始基线，精确释放构成和长期稳定性仍未解释。每组仅一次三轮观测，不宣称全部原生资源已释放，也不直接更改默认开关。下一轮见“内部执行 Agent：销毁路径完整故障回归”。
+
+## 2026-12-09 来源报告：锁修复通过，HCCL显存增长仍需处理（历史）
 
 用户回传[handoff a31f570b](https://github.com/whisky286/sglang-handoff/blob/a31f570ba8084a02c61ae3a925b5f0df5ac72970/validation/2026-12-09-resource-cleanup-lock-fix/REPORT.md)，被测提交为2c9c328d0ea297a99c4835da88b297373c652e18。本机核对16份原件的大小和Git blob SHA，并解压专项首轮的完整服务日志；本轮没有直接执行NPU或重新运行模型。
 
@@ -32,7 +51,7 @@ survivor-fault专项两轮通过，最终rank0/3 healthy、rank1/2 dead、epoch3
 
 两组同服务三轮repeat均报告通过。首轮到第三轮跨两次新增恢复，持续存活进程的FD增量为0、线程各增加24、退休HCCL各增加8；allocated/reserved不变。rank0进程显存增加103/104MiB，rank2/3在两组中均各增加12355MiB，即约12.1GiB（十进制约12.9GB），平均每次新增恢复约6.03GiB。附带epoch6清理日志为累计销毁12个Gloo、解除3个Buffer引用、保留12个HCCL组。
 
-这些值支持继续处理HCCL资源；但不同rank增量不同，且未附repeat三阶段npu-smi和proc原件，不能独立确认增长全部来自旧HCCL。下一步在同环境同负载下单独比较保留/销毁旧HCCL，检查显存斜率、请求终态和切换暂停。默认策略暂不改变；Gloo/Buffer退休计数为0也不证明所有原生资源都已释放。
+这些值支持继续处理HCCL资源；但不同rank增量不同，且该轮未附repeat三阶段npu-smi和proc原件，当时不能独立确认增长全部来自旧HCCL。该轮记录的下一步是单独比较保留/销毁旧HCCL；后续对照及原始采样见上节。默认策略当时未改变；Gloo/Buffer退休计数为0也不证明所有原生资源都已释放。
 
 ## 2026-12-08 资源回收回归与修复（历史）
 
@@ -250,11 +269,11 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 旧 HCCL 默认保留，`retired_hccl_groups` 及其增长仍单独记录。只有单独设置 `SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1` 才启用试验性销毁；默认验收不设置它。即使功能检查通过，也不能据此宣称物理内存零增长或 NPU DeepEP 原生资源已立即释放。脚本不设置未经实测的 RSS/HBM 阈值，需结合三阶段原始文件、请求结束情况和逐轮增量判断。
 
-### 内部执行 Agent：旧 HCCL 保留／销毁对照
+### 内部执行 Agent：销毁路径完整故障回归
 
-下一轮单独比较旧HCCL保留与销毁。执行 Agent 在 NPU 机器上整段运行下列命令，不改用 Python 验收脚本。两组使用相同代码、设备0–3、网卡lo、`HCCL_BUFFSIZE=1000`、模型和负载，依次启动两个独立服务，各恢复三次；开关0为保留，1为试验性销毁。试验性路径尚未NPU验证，不更改服务默认值。
+上一轮[保留／销毁对照](https://github.com/whisky286/sglang-handoff/blob/16df6ace08d36f4a9824b42c574f4b60adb71516/validation/2026-12-09-hccl-retain-destroy-compare/REPORT.md)已确认repeat三轮的GB级持续增长在销毁组消失，但尚未覆盖准备中止和第二次故障。本轮保持业务代码不变，显式设置`SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1`，验证完整六场景各两轮；不要在本轮修改服务默认值或顺带改业务代码。
 
-开始前确认31000端口和设备0–3可供本轮使用；不要停止其他服务，不复用旧实验PID。任一次失败就停止，脚本保留现场，不进入下一组，也不通过重复发送结果未知的恢复请求来制造成功。若保留组失败则不运行销毁组；若销毁组失败，保留两组材料并如实提交失败handoff。
+开始前确认31000端口和设备0–3可供本轮使用；不要停止其他服务，不复用旧实验PID。执行Agent在NPU机器上整段运行以下命令，不改用Python验收脚本。脚本若失败就停止并保留现场，不自动补跑，不重复发送结果未知的恢复请求。
 
 ```bash
 (
@@ -263,41 +282,48 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
   . /home/hww/env.sh
   git switch parallel-capacity-recovery
   git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery
-  RESOURCE_COMPARE_DIR="artifacts/npu_ft/hccl-compare-$(date +%Y%m%d-%H%M%S)-$$"
-  mkdir -p "$RESOURCE_COMPARE_DIR"
-  printf 'RESOURCE_COMPARE_DIR=%s\n' "$RESOURCE_COMPARE_DIR"
-  git rev-parse HEAD > "$RESOURCE_COMPARE_DIR/code-head.txt"
-  git status --short > "$RESOURCE_COMPARE_DIR/code-status.txt"
-  git diff --binary > "$RESOURCE_COMPARE_DIR/code.diff"
-  for hccl_cleanup in 0 1; do
-    PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
-    MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
-    ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
-    HCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo HCCL_BUFFSIZE=1000 \
-    HCCL_OP_EXPANSION_MODE=AIV HCCL_EXEC_TIMEOUT=2 HCCL_EVENT_TIMEOUT=3 \
-    SGLANG_HOST_IP=127.0.0.1 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
-    SGLANG_NPU_FT_DESTROY_RETIRED_HCCL="$hccl_cleanup" \
-    FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
-    FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
-    FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
-    bash test/manual/ep/run_npu_ft_bench.sh reliability \
-      --case repeat --repeat-cycles 3 --rounds 1 \
-      --output "$RESOURCE_COMPARE_DIR/hccl-$hccl_cleanup"
-  done
+  HCCL_DESTROY_DIR="artifacts/npu_ft/hccl-destroy-all-$(date +%Y%m%d-%H%M%S)-$$"
+  mkdir -p "$HCCL_DESTROY_DIR"
+  exec > >(tee "$HCCL_DESTROY_DIR/console.log") 2>&1
+  printf 'HCCL_DESTROY_DIR=%s\n' "$HCCL_DESTROY_DIR"
+  date --iso-8601=seconds | tee "$HCCL_DESTROY_DIR/start-time.txt"
+  git rev-parse HEAD > "$HCCL_DESTROY_DIR/code-head.txt"
+  git status --short > "$HCCL_DESTROY_DIR/code-status.txt"
+  git diff --binary > "$HCCL_DESTROY_DIR/code.diff"
+  PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
+  MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+  ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+  HCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo HCCL_BUFFSIZE=1000 \
+  HCCL_OP_EXPANSION_MODE=AIV HCCL_EXEC_TIMEOUT=2 HCCL_EVENT_TIMEOUT=3 \
+  SGLANG_HOST_IP=127.0.0.1 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+  SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1 \
+  FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+  FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+  FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+  bash test/manual/ep/run_npu_ft_bench.sh reliability \
+    --case all --repeat-cycles 3 --rounds 2 \
+    --output "$HCCL_DESTROY_DIR"
   jq '{run:input_filename,resource_growth:.resource_growth}' \
-    "$RESOURCE_COMPARE_DIR/hccl-0/reliability-1-repeat/summary.json" \
-    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json" |
-    tee "$RESOURCE_COMPARE_DIR/resource-growth.jsonl"
-  jq -e 'all(.cycles[].resources.schedulers[];
-    .retired_hccl_groups==0 and .resource_cleanup_error==null)' \
-    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json" |
-    tee "$RESOURCE_COMPARE_DIR/hccl-destroy-check.txt"
+    "$HCCL_DESTROY_DIR"/reliability-*-repeat/summary.json |
+    tee "$HCCL_DESTROY_DIR/resource-growth.jsonl"
+  jq -e '
+    ([.. | objects | select(has("schedulers")) | .schedulers[]] | length > 0)
+    and all(.. | objects | select(has("schedulers")) | .schedulers[];
+      .retired_hccl_groups == 0 and .resource_cleanup_error == null)
+  ' "$HCCL_DESTROY_DIR"/reliability-*/summary.json |
+    tee "$HCCL_DESTROY_DIR/hccl-destroy-check.txt"
+  if grep -R -nE 'HcclCommDestroy|NPU FT retired resource cleanup failed' \
+    --include='server.log' "$HCCL_DESTROY_DIR"; then
+    printf 'HCCL destroy error found; inspect the original logs.\n'
+    exit 1
+  fi
+  date --iso-8601=seconds | tee "$HCCL_DESTROY_DIR/end-time.txt"
 )
 ```
 
-销毁组检查通过后，仍要比较rank2/3每轮进程显存、线程/RSS和切换时间，核对原始npu-smi、PID及HcclCommDestroy错误日志；当前计数只表示框架解除登记和所有权，不能单凭HCCL退休计数归零就宣称原生显存已释放。若保留组出现的GB级增长在销毁组消失，才有证据支持这条清理路径有效；若仍增长或模型输出失败，保留两组原件继续定位，不把功能success当成显存验收通过。
+预期根汇总为六类两轮12/12 PASS；normal准备期间输出、接入和1536-token长流检查通过，repeat每轮四卡恢复健康且仅rank1换PID，joiner-exit/timeout/cancel旧准备失效后同服务可再次补卡，survivor-fault最终rank0/3健康两卡。所有出现的资源快照均需退休HCCL为0且无清理错误；两组repeat还需列出rank0/2/3逐阶段HBM、同PID首末增量、线程/RSS/FD，并核对原始npu-smi。功能success和计数归零仍不能单独证明原生显存完全释放。
 
-执行完成后，将结果提交到 [sglang-handoff](https://github.com/whisky286/sglang-handoff) 的 `validation/<实际日期>-hccl-retain-destroy-compare/`。按既有交接格式编写 `REPORT.md`，并附上整个 `hccl-compare-*` 比较目录或其中完整证据文件；不要只提交上面的摘要输出。报告必须写明实际HEAD和差异、执行命令、开始/结束时间、退出状态、两组结果目录、保留/销毁的逐轮HBM及首末增量、退休HCCL计数、清理错误、请求终态和切换时间。原始 `/proc`、npu-smi、inspect、PID、server.log、SSE、各轮summary和控制台记录都要保留；未执行或失败的项目明确标注，不能写成PASS。
+执行完成后，将结果提交到[sglang-handoff](https://github.com/whisky286/sglang-handoff)的`validation/<实际日期>-hccl-destroy-all/`。`REPORT.md`必须写明实际HEAD和差异、完整命令、开始/结束时间、退出状态、12个场景的实际终态、repeat显存与资源增量、HCCL销毁计数和错误、请求终态、切换/输出间隔，以及最终显存不均衡是否仍存在。附上整个`hccl-destroy-all-*`目录或完整证据分卷，包括控制台、原始`/proc`、npu-smi、inspect、PID、server.log、SSE、summary和版本环境；失败或未完成项如实标注，不把补跑写成一次完整通过。完整回归通过后再由本机分析是否改默认值；本机不直接根据单次repeat改默认。
 
 ## 取消与超时的区别
 
