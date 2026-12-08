@@ -250,17 +250,25 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 
 旧 HCCL 默认保留，`retired_hccl_groups` 及其增长仍单独记录。只有单独设置 `SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1` 才启用试验性销毁；默认验收不设置它。即使功能检查通过，也不能据此宣称物理内存零增长或 NPU DeepEP 原生资源已立即释放。脚本不设置未经实测的 RSS/HBM 阈值，需结合三阶段原始文件、请求结束情况和逐轮增量判断。
 
-下一轮单独比较旧HCCL保留与销毁。下列命令在相同设备、环境、负载和代码下依次启动两个独立服务，各恢复三次；开关0为保留，1为试验性销毁。任一次失败就停止，脚本保留现场，不进入下一组。试验性路径尚未NPU验证，不更改服务默认值。
+### 内部执行 Agent：旧 HCCL 保留／销毁对照
+
+下一轮单独比较旧HCCL保留与销毁。执行 Agent 在 NPU 机器上整段运行下列命令，不改用 Python 验收脚本。两组使用相同代码、设备0–3、网卡lo、`HCCL_BUFFSIZE=1000`、模型和负载，依次启动两个独立服务，各恢复三次；开关0为保留，1为试验性销毁。试验性路径尚未NPU验证，不更改服务默认值。
+
+开始前确认31000端口和设备0–3可供本轮使用；不要停止其他服务，不复用旧实验PID。任一次失败就停止，脚本保留现场，不进入下一组，也不通过重复发送结果未知的恢复请求来制造成功。若保留组失败则不运行销毁组；若销毁组失败，保留两组材料并如实提交失败handoff。
 
 ```bash
 (
-  set -e
+  set -eo pipefail
   cd /home/hww/projects/sglang
   . /home/hww/env.sh
   git switch parallel-capacity-recovery
   git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery
   RESOURCE_COMPARE_DIR="artifacts/npu_ft/hccl-compare-$(date +%Y%m%d-%H%M%S)-$$"
   mkdir -p "$RESOURCE_COMPARE_DIR"
+  printf 'RESOURCE_COMPARE_DIR=%s\n' "$RESOURCE_COMPARE_DIR"
+  git rev-parse HEAD > "$RESOURCE_COMPARE_DIR/code-head.txt"
+  git status --short > "$RESOURCE_COMPARE_DIR/code-status.txt"
+  git diff --binary > "$RESOURCE_COMPARE_DIR/code.diff"
   for hccl_cleanup in 0 1; do
     PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
     MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
@@ -278,14 +286,18 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
   done
   jq '{run:input_filename,resource_growth:.resource_growth}' \
     "$RESOURCE_COMPARE_DIR/hccl-0/reliability-1-repeat/summary.json" \
-    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json"
+    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json" |
+    tee "$RESOURCE_COMPARE_DIR/resource-growth.jsonl"
   jq -e 'all(.cycles[].resources.schedulers[];
     .retired_hccl_groups==0 and .resource_cleanup_error==null)' \
-    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json"
+    "$RESOURCE_COMPARE_DIR/hccl-1/reliability-1-repeat/summary.json" |
+    tee "$RESOURCE_COMPARE_DIR/hccl-destroy-check.txt"
 )
 ```
 
-回传整个比较目录。销毁组检查通过后，仍要比较rank2/3每轮进程显存、线程/RSS和切换时间，核对原始npu-smi、PID及HcclCommDestroy错误日志；当前计数只表示框架解除登记和所有权，不能单凭HCCL退休计数归零就宣称原生显存已释放。若默认组的GB级增长消失，才有证据支持这条清理路径有效；若仍增长或模型输出失败，保留两组原件继续定位，不把功能success当成显存验收通过。
+销毁组检查通过后，仍要比较rank2/3每轮进程显存、线程/RSS和切换时间，核对原始npu-smi、PID及HcclCommDestroy错误日志；当前计数只表示框架解除登记和所有权，不能单凭HCCL退休计数归零就宣称原生显存已释放。若保留组出现的GB级增长在销毁组消失，才有证据支持这条清理路径有效；若仍增长或模型输出失败，保留两组原件继续定位，不把功能success当成显存验收通过。
+
+执行完成后，将结果提交到 [sglang-handoff](https://github.com/whisky286/sglang-handoff) 的 `validation/<实际日期>-hccl-retain-destroy-compare/`。按既有交接格式编写 `REPORT.md`，并附上整个 `hccl-compare-*` 比较目录或其中完整证据文件；不要只提交上面的摘要输出。报告必须写明实际HEAD和差异、执行命令、开始/结束时间、退出状态、两组结果目录、保留/销毁的逐轮HBM及首末增量、退休HCCL计数、清理错误、请求终态和切换时间。原始 `/proc`、npu-smi、inspect、PID、server.log、SSE、各轮summary和控制台记录都要保留；未执行或失败的项目明确标注，不能写成PASS。
 
 ## 取消与超时的区别
 
