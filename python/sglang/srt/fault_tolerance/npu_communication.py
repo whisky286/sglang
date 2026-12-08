@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Sequence
 
@@ -36,6 +36,60 @@ class NpuFTCommunication:
     mlp_sync_group: Any
     active_original_ranks: tuple[int, ...]
     generation: int = 0
+    retired_gloo_groups: list[Any] = field(default_factory=list)
+    resource_cleanup: dict = field(default_factory=dict)
+
+    def _cleanup_replaced_mlp_groups(self):
+        if not self.retired_gloo_groups:
+            return
+        from torch.distributed.distributed_c10d import _world
+
+        from sglang.srt.distributed.parallel_state import (
+            get_moe_ep_group,
+            get_tp_group,
+            get_world_group,
+        )
+        from sglang.srt.eplb.process_group_context import (
+            get_eplb_process_group_context,
+        )
+
+        protected = {id(_world.default_pg), id(self.mlp_sync_group)}
+        for coordinator in (get_world_group(), get_tp_group(), get_moe_ep_group()):
+            protected.update((id(coordinator.device_group), id(coordinator.cpu_group)))
+        eplb = get_eplb_process_group_context()
+        protected.update((id(eplb.control_group), id(eplb.device_group)))
+        stats = self.resource_cleanup
+        stats.setdefault("destroyed_gloo_groups", 0)
+        stats.setdefault("destroyed_hccl_groups", 0)
+        stats.setdefault("released_buffers", 0)
+        retained = []
+        seen = set()
+        errors = []
+        for group in self.retired_gloo_groups:
+            identity = id(group)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if identity in protected:
+                retained.append(group)
+                continue
+            try:
+                dist.destroy_process_group(group)
+            except Exception as exc:
+                errors.append(str(exc))
+                retained.append(group)
+            else:
+                stats["destroyed_gloo_groups"] += 1
+        self.retired_gloo_groups = retained
+        stats.update(
+            last_epoch=self.generation,
+            last_error="; ".join(errors) if errors else None,
+        )
+        if errors:
+            raise RuntimeError(
+                "NPU FT scale-down Gloo cleanup failed; ownership retained: "
+                + stats["last_error"]
+            )
 
     def rebuild_survivor_groups(
         self,
@@ -69,6 +123,7 @@ class NpuFTCommunication:
         )
         original_eplb_device_group = get_moe_ep_group().device_group
         dist.barrier(group=mlp_sync_group)
+        old_mlp_sync_group = self.mlp_sync_group
         self.mlp_sync_group = mlp_sync_group
         self.active_original_ranks = active_ranks
         self.generation = generation
@@ -80,6 +135,12 @@ class NpuFTCommunication:
                 control_group_uses_cpu=True,
             )
         )
+        if (
+            old_mlp_sync_group is not None
+            and old_mlp_sync_group is not mlp_sync_group
+        ):
+            self.retired_gloo_groups.append(old_mlp_sync_group)
+        self._cleanup_replaced_mlp_groups()
         logger.info(
             "Rebuilt NPU FT survivor groups: original_rank=%s "
             "active_original_ranks=%s",

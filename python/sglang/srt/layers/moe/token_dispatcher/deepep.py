@@ -312,13 +312,17 @@ class DeepEPBuffer:
 
         Replacing the process-wide cache is essential: get_deepep_buffer does
         not compare a new group's identity with the cached buffer's group.
-        Keep old communication objects alive rather than destroying dead PGs.
+        The recovery boundary drops the final owned reference after all old
+        dispatch handles have been detached.
         """
         if not _is_npu:
             raise RuntimeError("NPU recovery cannot retire a non-NPU DeepEP buffer")
         state = cls._state()
         if state.buffer is not None:
-            retired.append(state.buffer)
+            if hasattr(retired, "retire_buffer"):
+                retired.retire_buffer(state.buffer)
+            else:
+                retired.append(state.buffer)
         state.buffer = None
         state.dispatch_mode = None
         # Handles and split-dispatch callbacks are bound to the old buffer.

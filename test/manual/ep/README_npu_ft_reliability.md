@@ -160,14 +160,38 @@ HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
 SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
 FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
 FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 FT_REQUEST_TIMEOUT=900 \
+FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
 bash test/manual/ep/run_npu_ft_bench.sh reliability \
   --case repeat --repeat-cycles 3 --rounds 1 \
   --output "artifacts/npu_ft/reliability-repeat-$(date +%Y%m%d-%H%M%S)"
 ```
 
-每轮保存 `recovered-inspect.json` 和 `recovered-npu-smi.txt`。父目录 `summary.json` 包含每个 rank 首轮到末轮的已分配显存、保留显存、退休通信对象增量。无法读取的显存数值记为 null，不补成0。
+每轮在四卡缩容前、三卡稳定后和恢复完成后分别保存 `four`、`three`、`recovered` 三组现场：`*-inspect.json`、`*-pids.json`、`*-resources.json`/`.jsonl`、完整 `*-npu-smi.txt`，以及 `*-resources/rank-*.status`、`stat` 和 `fds` 原始文件。父目录 `summary.json` 按 PID 和启动时间关联同身份进程，记录首轮到末轮的分配器显存、退休 HCCL、RSS、线程、文件描述符和 `npu-smi` 进程 HBM 增量。身份变化、文件不可读或输出无法解析时对应增量为 null，不补成 0；伪造表格行的 Shell 测试不等于已经验证所有真实 Ascend `npu-smi` 输出格式。
 
-当前实现为避免销毁仍可能被引用的旧通信对象，会保留已替换对象。脚本记录增长趋势，**没有把多轮通过解释为“没有资源增长”**，也没有未经实测制定泄漏阈值。需要结合每轮请求是否已结束、显存和退休对象增量，判断后续是否要增加安全释放步骤。
+当前实现先在既有暂停边界完成新成员安装和健康检查，再销毁已解绑的旧 Gloo、解除旧 DeepEP Buffer 的最终 Python 所有权，之后才允许 recovery validated/ACK。每次恢复后，脚本强制检查所有成员 `resource_cleanup_error==null`、`retired_gloo_groups==0` 和 `retired_buffers==0`；清理失败会关闭本次切换，不发布成功。候选中止清理也逐个删除已销毁对象，部分失败后重试不会重复销毁已成功的对象。
+
+旧 HCCL 默认保留，`retired_hccl_groups` 及其增长仍单独记录。只有单独设置 `SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1` 才启用试验性销毁；默认验收不设置它。即使功能检查通过，也不能据此宣称物理内存零增长或 NPU DeepEP 原生资源已立即释放。脚本不设置未经实测的 RSS/HBM 阈值，需结合三阶段原始文件、请求结束情况和逐轮增量判断。
+
+如需单独试验旧 HCCL 销毁，先确认默认 repeat 已通过，再使用独立输出目录执行完整命令；该路径尚未经过 NPU 实机验证，失败时保留现场，不与默认结果混合：
+
+```bash
+cd /home/hww/projects/sglang &&
+. /home/hww/env.sh &&
+git switch parallel-capacity-recovery &&
+git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery &&
+PATH=/home/hww/miniconda3/envs/sglang-ft/bin:$PATH \
+MODEL_PATH=/mnt/share/weights/DeepSeek-V2-Lite-Chat \
+ASCEND_RT_VISIBLE_DEVICES=8,9,10,11 \
+HCCL_SOCKET_IFNAME=enp209s0f3 GLOO_SOCKET_IFNAME=enp209s0f3 \
+SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+SGLANG_NPU_FT_DESTROY_RETIRED_HCCL=1 \
+FT_PORT=31000 FT_LOAD_RATE=0.05 FT_PROBE_TIMEOUT=30 \
+FT_MAX_RUNNING_REQUESTS=8 FT_MAX_TOTAL_TOKENS=4096 \
+FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
+bash test/manual/ep/run_npu_ft_bench.sh reliability \
+  --case repeat --repeat-cycles 3 --rounds 1 \
+  --output "artifacts/npu_ft/reliability-repeat-hccl-destroy-$(date +%Y%m%d-%H%M%S)"
+```
 
 ## 取消与超时的区别
 

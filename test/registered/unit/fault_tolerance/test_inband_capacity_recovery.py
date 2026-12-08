@@ -337,10 +337,12 @@ class TestSwitchBoundary(CustomTestCase):
         with (
             patch.object(recovery, "install_survivor"),
             patch.object(recovery, "validate_cohort"),
+            patch.object(recovery, "cleanup_retired_resources") as cleanup,
         ):
             recovery.complete_recovery_switch(
                 scheduler, self.request("recover_switch"), survivor=True
             )
+        cleanup.assert_called_once_with(scheduler)
         self.assertTrue(scheduler._engine_paused)
         self.assertTrue(scheduler._ft_recovery_validated)
         self.assertTrue(scheduler.tp_worker.model_runner._npu_ft_preparing)
@@ -354,6 +356,27 @@ class TestSwitchBoundary(CustomTestCase):
             patch.object(recovery, "install_survivor"),
             patch.object(
                 recovery, "validate_cohort", side_effect=RuntimeError("bad HCCL")
+            ),
+            patch.object(recovery, "cleanup_retired_resources") as cleanup,
+        ):
+            result = self.command(scheduler, self.request("recover_switch"))
+        cleanup.assert_not_called()
+        self.assertFalse(result.success)
+        self.assertTrue(scheduler._engine_paused)
+        self.assertFalse(getattr(scheduler, "_ft_recovery_validated", False))
+
+    def test_cleanup_failure_does_not_acknowledge_validated_recovery(self):
+        scheduler = self.scheduler()
+        scheduler._engine_paused = True
+        scheduler._ft_recovery_epoch = 2
+        with (
+            self.comm(),
+            patch.object(recovery, "install_survivor"),
+            patch.object(recovery, "validate_cohort"),
+            patch.object(
+                recovery,
+                "cleanup_retired_resources",
+                side_effect=RuntimeError("old Gloo still owned"),
             ),
         ):
             result = self.command(scheduler, self.request("recover_switch"))
@@ -370,6 +393,7 @@ class TestSwitchBoundary(CustomTestCase):
             self.comm(2),
             patch.object(recovery, "install_survivor") as install,
             patch.object(recovery, "validate_cohort") as validate,
+            patch.object(recovery, "cleanup_retired_resources"),
         ):
             self.assertTrue(
                 self.command(scheduler, self.request("recover_switch")).success

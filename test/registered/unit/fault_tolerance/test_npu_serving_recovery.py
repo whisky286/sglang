@@ -739,6 +739,19 @@ class TestNpuRecoveryRuntime(CustomTestCase):
         self.assertFalse(hasattr(dispatcher, "_dispatch_intermediate_state"))
         self.assertEqual(dispatcher._stage, "initial")
 
+        state.buffer = old_buffer
+        owner_context = SimpleNamespace(retire_buffer=Mock())
+        with patch(
+            "sglang.srt.distributed.parallel_state.get_moe_ep_group",
+            return_value=SimpleNamespace(device_group=new_group),
+        ):
+            method(
+                owner,
+                SimpleNamespace(modules=lambda: []),
+                owner_context,
+            )
+        owner_context.retire_buffer.assert_called_once_with(old_buffer)
+
 
 class TestNpuRecoveryProbeDiagnostics(CustomTestCase):
     def load_probe(self):

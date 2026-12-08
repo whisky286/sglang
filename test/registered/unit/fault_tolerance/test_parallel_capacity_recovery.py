@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 import unittest
@@ -325,6 +326,151 @@ class TestParallelRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             recovery.abort_survivor(scheduler, request("recover_abort", 1))
         self.assertFalse(scheduler.tp_worker.model_runner._npu_ft_preparing)
+
+    def test_abort_partial_failure_keeps_only_groups_not_destroyed(self):
+        scheduler, _, _ = self.scheduler()
+        candidate = recovery.RecoveryGroups(
+            Mock(), RankRecoveryPlan(2, (True, True, False, True), (2,)), 0, 1
+        )
+        failed, released = Mock(), Mock()
+        candidate.groups = {"failed": failed, "released": released}
+        scheduler._ft_candidate = candidate
+        scheduler._ft_candidate_aborted = False
+        scheduler._ft_candidate_future = Future()
+
+        def destroy(group):
+            if group is failed:
+                raise RuntimeError("candidate destroy failed")
+
+        with patch.object(
+            recovery.dist, "destroy_process_group", side_effect=destroy
+        ) as destroy_group:
+            recovery.abort_survivor(scheduler, request("recover_abort"))
+            scheduler._ft_candidate_future.set_result(None)
+            for _ in range(200):
+                if scheduler._ft_candidate_cleanup_error:
+                    break
+                scheduler._ft_candidate_cleanup_done.wait(0.01)
+            self.assertIn("candidate destroy failed", scheduler._ft_candidate_cleanup_error)
+            self.assertEqual(candidate.groups, {"failed": failed})
+            destroy_group.assert_any_call(released)
+            destroy_group.assert_any_call(failed)
+            recovery.abort_survivor(scheduler, request("recover_abort"))
+            self.assertEqual(destroy_group.call_count, 2)
+
+    def test_retired_cleanup_releases_gloo_and_buffers_but_preserves_live_and_hccl(self):
+        plan = RankRecoveryPlan(2, (True, True, False, True), (2,))
+        context = recovery.RecoveryGroups(Mock(), plan, 0, 1)
+        active_gloo, active_hccl = object(), object()
+        context.groups = {
+            ("world", (0,), "gloo"): active_gloo,
+            ("world", (0,), "hccl"): active_hccl,
+        }
+        previous = recovery.RecoveryGroups(Mock(), plan, 0, 1)
+        nested_gloo, nested_hccl = object(), object()
+        previous.groups = {
+            ("world", (0,), "gloo"): nested_gloo,
+            ("world", (0,), "hccl"): nested_hccl,
+        }
+        direct_gloo, direct_hccl, buffer, scale_down_gloo = (
+            object(),
+            object(),
+            object(),
+            object(),
+        )
+        context.retired.append(previous)
+        context.retire_group(direct_gloo, "gloo")
+        context.retire_group(direct_hccl, "hccl")
+        context.retire_buffer(buffer)
+        comm = SimpleNamespace(
+            retired_gloo_groups=[scale_down_gloo], resource_cleanup={}
+        )
+        with (
+            patch.object(recovery, "_groups", context),
+            patch(
+                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
+                return_value=comm,
+            ),
+            patch.object(
+                recovery,
+                "_live_group_ids",
+                return_value={id(active_gloo), id(active_hccl)},
+            ),
+            patch.object(recovery.dist, "destroy_process_group") as destroy,
+        ):
+            recovery.cleanup_retired_resources(SimpleNamespace())
+            destroyed = [call.args[0] for call in destroy.call_args_list]
+            self.assertCountEqual(
+                destroyed, [nested_gloo, direct_gloo, scale_down_gloo]
+            )
+            self.assertNotIn(active_gloo, destroyed)
+            self.assertNotIn(active_hccl, destroyed)
+            recovery.cleanup_retired_resources(SimpleNamespace())
+            self.assertEqual(destroy.call_count, 3)
+        self.assertEqual(comm.retired_gloo_groups, [])
+        self.assertEqual(recovery._retired_counts(context)["gloo"], 0)
+        self.assertEqual(recovery._retired_counts(context)["buffer"], 0)
+        self.assertEqual(recovery._retired_counts(context)["hccl"], 2)
+        self.assertEqual(comm.resource_cleanup["released_buffers"], 1)
+        self.assertEqual(context.groups["world", (0,), "gloo"], active_gloo)
+
+    def test_retired_hccl_destroy_requires_explicit_switch_and_never_hits_live_group(self):
+        plan = RankRecoveryPlan(2, (True, True, False, True), (2,))
+        context = recovery.RecoveryGroups(Mock(), plan, 0, 1)
+        live, retired = object(), object()
+        context.groups["world", (0,), "hccl"] = live
+        context.retire_group(retired, "hccl")
+        comm = SimpleNamespace(retired_gloo_groups=[], resource_cleanup={})
+        with (
+            patch.dict(os.environ, {"SGLANG_NPU_FT_DESTROY_RETIRED_HCCL": "1"}),
+            patch.object(recovery, "_groups", context),
+            patch(
+                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
+                return_value=comm,
+            ),
+            patch.object(recovery, "_live_group_ids", return_value={id(live)}),
+            patch.object(recovery.dist, "destroy_process_group") as destroy,
+        ):
+            recovery.cleanup_retired_resources(SimpleNamespace())
+        destroy.assert_called_once_with(retired)
+        self.assertEqual(recovery._retired_counts(context)["total"], 0)
+        self.assertIs(context.groups["world", (0,), "hccl"], live)
+
+    def test_cleanup_failure_retains_failed_owner_and_does_not_redestroy_successes(self):
+        plan = RankRecoveryPlan(2, (True, True, False, True), (2,))
+        context = recovery.RecoveryGroups(Mock(), plan, 0, 1)
+        failed, released = object(), object()
+        context.retire_group(failed, "gloo")
+        context.retire_group(released, "gloo")
+        comm = SimpleNamespace(retired_gloo_groups=[], resource_cleanup={})
+
+        def fail_once(group):
+            if group is failed:
+                raise RuntimeError("destroy failed")
+
+        common = (
+            patch.object(recovery, "_groups", context),
+            patch(
+                "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
+                return_value=comm,
+            ),
+            patch.object(recovery, "_live_group_ids", return_value=set()),
+        )
+        with common[0], common[1], common[2], patch.object(
+            recovery.dist, "destroy_process_group", side_effect=fail_once
+        ) as destroy:
+            with self.assertRaisesRegex(RuntimeError, "ownership retained"):
+                recovery.cleanup_retired_resources(SimpleNamespace())
+            self.assertEqual(destroy.call_count, 2)
+        self.assertEqual(context.retired, [failed])
+        self.assertIsNotNone(comm.resource_cleanup["last_error"])
+        with common[0], common[1], common[2], patch.object(
+            recovery.dist, "destroy_process_group"
+        ) as retry:
+            recovery.cleanup_retired_resources(SimpleNamespace())
+        retry.assert_called_once_with(failed)
+        self.assertEqual(context.retired, [])
+        self.assertIsNone(comm.resource_cleanup["last_error"])
 
     def test_health_forward_restores_live_request_table_on_success_and_failure(self):
         distributed = ModuleType("sglang.srt.distributed.parallel_state")

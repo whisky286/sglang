@@ -21,11 +21,62 @@ rl_inspect() {
   rl_control inspect_recovery "$label" '[]' 5
   [ "$(cat "$CASE_DIR/$label.http")" = 200 ] && jq -e '.success' "$CASE_DIR/$label.json" >/dev/null
 }
+rl_npu_process_memory() {
+  local file=$1 pid=$2
+  [ -r "$file" ] || return 1
+  awk -F'|' -v pid="$pid" '
+    {
+      identity=$2
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", identity)
+      count=split(identity, fields, /[[:space:]]+/)
+      memory=$4
+      gsub(/[[:space:]]/, "", memory)
+      if (count > 0 && fields[count] == pid && memory ~ /^[0-9]+$/) {
+        total += memory; found=1
+      }
+    }
+    END {if (found) print total; else exit 1}' "$file"
+}
 rl_snapshot() {
-  local label=$1
+  local label=$1 proc_root=${FT_PROC_ROOT:-/proc} resource_dir
+  local row rank pid ticks rss threads fds hbm fd status
   ft_schedulers "$CASE_DIR/$label-pids.json"
   rl_inspect "$label-inspect"
-  if command -v npu-smi >/dev/null; then npu-smi info > "$CASE_DIR/$label-npu-smi.txt" 2>&1; fi
+  if command -v npu-smi >/dev/null; then
+    npu-smi info > "$CASE_DIR/$label-npu-smi.txt" 2>&1 || true
+  fi
+  resource_dir="$CASE_DIR/$label-resources"; mkdir -p "$resource_dir"
+  : > "$CASE_DIR/$label-resources.jsonl"
+  while IFS= read -r row; do
+    rank=$(jq -r '.rank' <<< "$row"); pid=$(jq -r '.pid' <<< "$row")
+    ticks=$(jq -r '.start_ticks' <<< "$row")
+    rss=null; threads=null; fds=null; hbm=null
+    if ft_identity_matches "$pid" "$ticks"; then
+      status="$resource_dir/rank-$rank.status"
+      if cp "$proc_root/$pid/status" "$status" 2>/dev/null; then
+        rss=$(awk '$1=="VmRSS:" {printf "%.0f", $2 * 1024}' "$status")
+        threads=$(awk '$1=="Threads:" {print $2}' "$status")
+        [[ "$rss" =~ ^[0-9]+$ ]] || rss=null
+        [[ "$threads" =~ ^[0-9]+$ ]] || threads=null
+      fi
+      cp "$proc_root/$pid/stat" "$resource_dir/rank-$rank.stat" 2>/dev/null || true
+      if ls -l "$proc_root/$pid/fd" > "$resource_dir/rank-$rank.fds" 2>/dev/null; then
+        fds=0
+        for fd in "$proc_root/$pid/fd"/*; do
+          [ -e "$fd" ] || [ -L "$fd" ] || continue
+          fds=$((fds + 1))
+        done
+      fi
+      hbm=$(rl_npu_process_memory "$CASE_DIR/$label-npu-smi.txt" "$pid" 2>/dev/null) || hbm=null
+      [[ "$hbm" =~ ^[0-9]+$ ]] || hbm=null
+      [ "$hbm" = null ] || hbm=$((hbm * 1048576))
+    fi
+    jq -nc --argjson rank "$rank" --argjson pid "$pid" --arg ticks "$ticks" \
+      --argjson rss "$rss" --argjson threads "$threads" --argjson fds "$fds" --argjson hbm "$hbm" \
+      '{rank:$rank,pid:$pid,start_ticks:$ticks,rss_bytes:$rss,thread_count:$threads,
+        fd_count:$fds,process_hbm_bytes:$hbm}' >> "$CASE_DIR/$label-resources.jsonl"
+  done < <(jq -c '.[]' "$CASE_DIR/$label-pids.json")
+  jq -s 'sort_by(.rank)' "$CASE_DIR/$label-resources.jsonl" > "$CASE_DIR/$label-resources.json"
 }
 rl_wait_mask() {
   local mask=$1 deadline=$((SECONDS + STATUS_TIMEOUT))
@@ -113,6 +164,7 @@ rl_finish_long() {
   jq -e '.outcome=="normal"' "$CASE_DIR/long/result.json" >/dev/null
 }
 rl_fault_to_three() {
+  rl_snapshot four
   ft_inject_fault "$CASE_DIR/fault-stream"
   ft_apply scale_down scale-down
   ft_wait_status three
@@ -135,20 +187,45 @@ rl_repeat() {
       ($events|map(select(.event=="recover_returned"))|first) as $end |
       $long[0].sent<$start.at and $long[0].ended>$end.at' >/dev/null
     rl_snapshot recovered
+    jq -e 'all(.schedulers[]; .resource_cleanup_error==null and
+      .retired_gloo_groups==0 and .retired_buffers==0)' \
+      "$CASE_DIR/recovered-inspect.json" >/dev/null
     ft_collect_request_timings "$SERVER_DIR/server.log" "$CASE_DIR/request-timings.json"
     jq -n --argjson cycle "$cycle" --slurpfile recover "$CASE_DIR/recover.json" \
       --slurpfile resources "$CASE_DIR/recovered-inspect.json" \
-      '{success:true,cycle:$cycle,recover:$recover[0],resources:$resources[0]}' > "$CASE_DIR/summary.json"
+      --slurpfile four "$CASE_DIR/four-inspect.json" \
+      --slurpfile four_process "$CASE_DIR/four-resources.json" \
+      --slurpfile three "$CASE_DIR/three-inspect.json" \
+      --slurpfile three_process "$CASE_DIR/three-resources.json" \
+      --slurpfile recovered_process "$CASE_DIR/recovered-resources.json" '
+      def merge($inspect; $process):
+        $inspect | .schedulers |= map(. as $scheduler |
+          . + {process:($process|map(select(.rank==$scheduler.rank))|first)});
+      {success:true,cycle:$cycle,recover:$recover[0],
+       resources:merge($resources[0];$recovered_process[0]),
+       resource_phases:{four:merge($four[0];$four_process[0]),
+                        three:merge($three[0];$three_process[0])}}' > "$CASE_DIR/summary.json"
   done
   CASE_DIR=$root
   jq -s 'sort_by(.cycle) | . as $cycles |
     [.[].resources.schedulers[]] | sort_by(.rank) | group_by(.rank) |
-    def delta($key): if .[0][$key]!=null and .[-1][$key]!=null then .[-1][$key]-.[0][$key] else null end;
-    map({rank:.[0].rank,allocated_growth_bytes:delta("memory_allocated_bytes"),
+    def same_identity: .[0].process!=null and .[-1].process!=null and
+      .[0].process.pid==.[-1].process.pid and
+      .[0].process.start_ticks==.[-1].process.start_ticks;
+    def delta($key): if same_identity and .[0][$key]!=null and .[-1][$key]!=null
+      then .[-1][$key]-.[0][$key] else null end;
+    def process_delta($key): if same_identity and .[0].process[$key]!=null and
+      .[-1].process[$key]!=null then .[-1].process[$key]-.[0].process[$key] else null end;
+    map({rank:.[0].rank,pid_stable:same_identity,
+         allocated_growth_bytes:delta("memory_allocated_bytes"),
          reserved_growth_bytes:delta("memory_reserved_bytes"),
-         retired_objects_growth:(.[-1].retired_objects-.[0].retired_objects)}) |
+         retired_objects_growth:delta("retired_objects"),
+         retired_hccl_groups_growth:delta("retired_hccl_groups"),
+         rss_growth_bytes:process_delta("rss_bytes"),
+         thread_growth:process_delta("thread_count"),fd_growth:process_delta("fd_count"),
+         process_hbm_growth_bytes:process_delta("process_hbm_bytes")}) |
     {success:all($cycles[];.success),cycles:$cycles,resource_growth:.,
-     note:"记录首轮到末轮增量；未设置内存增长门槛，不把通过写成无资源增长。"}' \
+     note:"记录同身份进程首轮到末轮增量；PID变化或不可读值为null。Gloo和Buffer必须已回收，HCCL默认保留并单独计数；未设置物理内存增长门槛，不把通过写成无资源增长。"}' \
     "$root"/cycle-*/summary.json > "$root/summary.json"
   server_stop
 }

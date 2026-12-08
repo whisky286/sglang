@@ -250,13 +250,18 @@ rl_wait_cleanup
 REPEAT_CYCLES=3
 new_case() { CASE_DIR="$CASE_DIR/repeat"; mkdir -p "$CASE_DIR"; }
 server_start() { printf start >> "$CASE_DIR/starts"; SERVER_DIR="$CASE_DIR/server"; mkdir -p "$SERVER_DIR"; touch "$SERVER_DIR/server.log"; }
-ft_generation() { :; }; rl_fault_to_three() { :; }; rl_start_long() { :; }
+ft_generation() { :; }; rl_fault_to_three() { rl_snapshot four; rl_snapshot three; }; rl_start_long() { :; }
 ft_recover() {
   printf '{"success":true}' > "$CASE_DIR/recover.json"
   printf '%s\\n' '{"event":"recover_started","at":2}' '{"event":"recover_returned","at":3}' > "$CASE_DIR/events.jsonl"
 }
 rl_finish_long() { mkdir -p "$CASE_DIR/long"; printf '{"sent":1,"ended":4,"outcome":"normal"}' > "$CASE_DIR/long/result.json"; }
-rl_snapshot() { printf '{"schedulers":{"0":{"rank":0,"memory_allocated_bytes":%s,"memory_reserved_bytes":%s,"retired_objects":%s}}}' "$((cycle * 512))" "$((cycle * 1024))" "$cycle" > "$CASE_DIR/$1-inspect.json"; }
+rl_snapshot() {
+  printf '{"schedulers":{"0":{"rank":0,"memory_allocated_bytes":%s,"memory_reserved_bytes":%s,"retired_objects":%s,"retired_gloo_groups":0,"retired_hccl_groups":%s,"retired_buffers":0,"resource_cleanup_error":null}}}' \
+    "$((cycle * 512))" "$((cycle * 1024))" "$cycle" "$cycle" > "$CASE_DIR/$1-inspect.json"
+  printf '[{"rank":0,"pid":10,"start_ticks":"a","rss_bytes":%s,"thread_count":12,"fd_count":27,"process_hbm_bytes":%s}]' \
+    "$((cycle * 4096))" "$((cycle * 8192))" > "$CASE_DIR/$1-resources.json"
+}
 server_stop() { touch "$CASE_DIR/stopped"; }
 rl_repeat 1
 """
@@ -265,7 +270,44 @@ rl_repeat 1
         self.assertEqual((root / "starts").read_text(), "start")
         result = json.loads((root / "summary.json").read_text())
         self.assertEqual(len(result["cycles"]), 3)
+        self.assertEqual(result["resource_growth"][0]["rss_growth_bytes"], 8192)
+        self.assertEqual(
+            result["resource_growth"][0]["process_hbm_growth_bytes"], 16384
+        )
+        self.assertTrue(result["resource_growth"][0]["pid_stable"])
         self.assertTrue((root / "stopped").exists())
+
+    def test_snapshot_preserves_raw_resources_and_rejects_reused_pid_identity(self):
+        process = self.path / "proc" / "123"
+        (process / "fd").mkdir(parents=True)
+        (process / "status").write_text("Name:\tscheduler\nVmRSS:\t 256 kB\nThreads:\t12\n")
+        (process / "stat").write_text(
+            "123 (scheduler) S " + " ".join(["0"] * 18 + ["777"]) + "\n"
+        )
+        for index in range(3):
+            (process / "fd" / str(index)).touch()
+        self.shell(
+            f'''
+FT_PROC_ROOT="$CASE_DIR/proc"
+ft_schedulers() {{ printf '[{{"rank":0,"pid":123,"start_ticks":"777"}}]' > "$1"; }}
+rl_inspect() {{ printf '{{"schedulers":[]}}' > "$CASE_DIR/$1.json"; }}
+npu-smi() {{ printf '%s\\n' '| 8 0 123 | python | 2048 |'; }}
+rl_snapshot four
+ft_schedulers() {{ printf '[{{"rank":0,"pid":123,"start_ticks":"different"}}]' > "$1"; }}
+rl_snapshot stale
+'''
+        )
+        sample = json.loads((self.path / "four-resources.json").read_text())[0]
+        self.assertEqual(sample["rss_bytes"], 256 * 1024)
+        self.assertEqual(sample["thread_count"], 12)
+        self.assertEqual(sample["fd_count"], 3)
+        self.assertEqual(sample["process_hbm_bytes"], 2048 * 1024 * 1024)
+        self.assertEqual((self.path / "four-resources" / "rank-0.status").is_file(), True)
+        self.assertEqual((self.path / "four-resources" / "rank-0.stat").is_file(), True)
+        self.assertIn("2048", (self.path / "four-npu-smi.txt").read_text())
+        stale = json.loads((self.path / "stale-resources.json").read_text())[0]
+        for key in ("rss_bytes", "thread_count", "fd_count", "process_hbm_bytes"):
+            self.assertIsNone(stale[key])
 
     def test_failed_prepare_modes_clean_before_retry_and_second_fault_shrinks(self):
         for mode, expected in (
@@ -399,9 +441,21 @@ class TestRecoveryInspection(CustomTestCase):
     def test_cleanup_states_are_cpu_only_and_retired_objects_are_counted_once(self):
         plan = RankRecoveryPlan(2, (True, True, False, True), (2,))
         group_a, group_b = object(), object()
-        old = npu_recovery.RecoveryGroups(Mock(), plan, 0, 1, retired=[group_b])
+        old = npu_recovery.RecoveryGroups(
+            Mock(),
+            plan,
+            0,
+            1,
+            retired=[group_b],
+            retired_kinds={id(group_b): "hccl"},
+        )
         context = npu_recovery.RecoveryGroups(
-            Mock(), plan, 0, 1, retired=[group_a, group_a, old]
+            Mock(),
+            plan,
+            0,
+            1,
+            retired=[group_a, group_a, old],
+            retired_kinds={id(group_a): "gloo"},
         )
         future = Future()
         future.set_result(None)
@@ -419,13 +473,26 @@ class TestRecoveryInspection(CustomTestCase):
         with (
             patch(
                 "sglang.srt.fault_tolerance.npu_communication.get_npu_ft_communication",
-                return_value=SimpleNamespace(generation=1),
+                return_value=SimpleNamespace(
+                    generation=1,
+                    resource_cleanup={
+                        "retained_gloo_groups": 99,
+                        "retained_hccl_groups": 99,
+                        "retained_buffers": 99,
+                        "pending_objects": 99,
+                    },
+                ),
             ),
             patch.object(npu_recovery, "_groups", context),
         ):
             snapshot = npu_recovery.inspect_recovery(scheduler)
             self.assertEqual(snapshot["candidate_state"], "ready")
             self.assertEqual(snapshot["retired_objects"], 2)
+            self.assertEqual(snapshot["retired_gloo_groups"], 1)
+            self.assertEqual(snapshot["retired_hccl_groups"], 1)
+            self.assertEqual(snapshot["resource_cleanup"]["pending_objects"], 2)
+            self.assertEqual(snapshot["resource_cleanup"]["retained_gloo_groups"], 1)
+            self.assertEqual(snapshot["resource_cleanup"]["retained_hccl_groups"], 1)
             scheduler._ft_candidate_aborted = True
             self.assertEqual(
                 npu_recovery.inspect_recovery(scheduler)["candidate_state"],

@@ -1,5 +1,6 @@
 import unittest
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -166,6 +167,7 @@ class TestNpuMLPSyncTimeout(CustomTestCase):
             patch(
                 "sglang.srt.fault_tolerance.npu_communication.set_eplb_process_group_context"
             ) as set_context,
+            patch.object(NpuFTCommunication, "_cleanup_replaced_mlp_groups"),
         ):
             communication.rebuild_survivor_groups([False, True, True, True])
 
@@ -181,6 +183,47 @@ class TestNpuMLPSyncTimeout(CustomTestCase):
         self.assertEqual(context.active_original_ranks, (1, 2, 3))
         self.assertTrue(context.control_group_uses_cpu)
         self.assertEqual(communication.active_original_ranks, (1, 2, 3))
+
+    def test_replaced_mlp_group_waits_while_tp_still_owns_it(self):
+        current, tp_cpu, obsolete = object(), object(), object()
+        communication = NpuFTCommunication(
+            store=Mock(),
+            original_rank=0,
+            timeout_sec=5,
+            mlp_sync_group=current,
+            active_original_ranks=(0, 2, 3),
+            retired_gloo_groups=[tp_cpu, obsolete, obsolete],
+        )
+        coordinator = SimpleNamespace(device_group=object(), cpu_group=tp_cpu)
+        with (
+            patch(
+                "sglang.srt.distributed.parallel_state.get_world_group",
+                return_value=coordinator,
+                create=True,
+            ),
+            patch(
+                "sglang.srt.distributed.parallel_state.get_tp_group",
+                return_value=coordinator,
+                create=True,
+            ),
+            patch(
+                "sglang.srt.distributed.parallel_state.get_moe_ep_group",
+                return_value=coordinator,
+            ),
+            patch(
+                "sglang.srt.eplb.process_group_context.get_eplb_process_group_context",
+                return_value=SimpleNamespace(control_group=current, device_group=object()),
+            ),
+            patch(
+                "sglang.srt.fault_tolerance.npu_communication.dist.destroy_process_group"
+            ) as destroy,
+        ):
+            communication._cleanup_replaced_mlp_groups()
+            communication._cleanup_replaced_mlp_groups()
+        destroy.assert_called_once_with(obsolete)
+        self.assertEqual(communication.retired_gloo_groups, [tp_cpu])
+        self.assertEqual(communication.resource_cleanup["destroyed_gloo_groups"], 1)
+        self.assertIsNone(communication.resource_cleanup["last_error"])
 
     def test_returning_process_uses_controller_epoch_instead_of_local_counter(self):
         prefixes = []
@@ -198,6 +241,7 @@ class TestNpuMLPSyncTimeout(CustomTestCase):
             patch(
                 "sglang.srt.fault_tolerance.npu_communication.set_eplb_process_group_context"
             ),
+            patch.object(NpuFTCommunication, "_cleanup_replaced_mlp_groups"),
         ):
             for rank, generation in ((0, 1), (2, 0)):
                 communication = NpuFTCommunication(
