@@ -1,6 +1,6 @@
 # 并行容量恢复：一键可靠性验收
 
-**最新回传：0405deed93（业务代码同2c9c328d0e）的旧HCCL保留／销毁对照各三轮通过。**同口径首轮恢复后到末轮，保留组rank2/3各增加12355MiB，销毁组各减少12114MiB；原始npu-smi确认本轮约6.03GiB/次的持续增长消失。销毁组未见清理错误，但最终显存低于基线、rank间不均衡，且只覆盖repeat；完整六场景回归前默认仍保留旧HCCL，详见下一节。
+**最新回传：0405deed93（业务代码同2c9c328d0e）的旧HCCL保留／销毁对照各三轮通过。**再次核对整卡HBM：首轮恢复后到第三轮，保留组存活卡各增加约12375–12376MiB，销毁组仅增加136–138MiB，GB级持续增长消失。进程统计列曾显示下降到约17GB，但整卡没有降到这个值，两种统计不能互换。本轮只覆盖repeat，完整六场景回归前默认仍保留旧HCCL。
 
 **历史功能基线：12740d8aae 已由用户回传 NPU 全场景两轮 12/12 PASS，包含正常恢复、同服务三轮恢复和四类准备失败处理。**本机于 2026-12-08 核对固定 handoff 的 17 份材料及全部 12 个场景摘要；结果和证据范围见“12740d8aae 实机复验”一节。
 
@@ -29,7 +29,20 @@
 
 销毁组每轮退休/保留HCCL均为0，累计销毁4/8/12，清理错误为null，完整日志未出现`HcclCommDestroy`；保留组退休HCCL为4/8/12。保留组存活rank线程首末各+24，销毁组为0；两组FD均不增长。故障注入仍有预期的507046和Traceback，不能写成整份日志无错误。
 
-六条跨恢复长请求均HTTP 200、normal、512 token、curl和collector退出码0。整个切换保留组4.360–4.677秒、销毁组4.478–5.006秒；本轮不是严格性能对照。销毁组末轮存活rank约16911–16932MiB，新rank1为30388MiB，且最终值低于初始基线，精确释放构成和长期稳定性仍未解释。每组仅一次三轮观测，不宣称全部原生资源已释放，也不直接更改默认开关。下一轮见“内部执行 Agent：销毁路径完整故障回归”。
+六条跨恢复长请求均HTTP 200、normal、512 token、curl和collector退出码0；原始PID记录确认每轮仅rank1更换进程，三个存活Scheduler跨三轮身份不变。整个切换保留组4.360–4.677秒、销毁组4.478–5.006秒；本轮不是严格性能对照。
+
+进一步核对同份npu-smi的整卡`HBM-Usage(MB)`列，得到下表，单位沿用采样换算为MiB。它与上面的`Process memory`列统计口径不同：
+
+| 恢复后整卡HBM | 保留卡0 | 保留卡2 | 保留卡3 | 销毁卡0 | 销毁卡2 | 销毁卡3 |
+|---|---:|---:|---:|---:|---:|---:|
+| cycle1 | 36215 | 36138 | 35865 | 34201 | 34123 | 33850 |
+| cycle2 | 42404 | 42328 | 42054 | 34331 | 34255 | 33982 |
+| cycle3 | 48591 | 48514 | 48240 | 34339 | 34259 | 33986 |
+| 首末增加 | 12376 | 12376 | 12375 | 138 | 136 | 136 |
+
+销毁组实际整卡约33GiB，并未降到进程列显示的约17GB，也没有低于初始约28GiB的整卡基线。末轮新rank1整卡33207MiB，与存活卡的差距约0.8–1.1GiB；不能把进程列的17GB/30GB差异说成整卡同量级的不均衡。具体统计如何归属尚未确认，但当前原始数据支持“后续两轮不再每次增加约6GiB”，不支持“物理占用每轮减少约6GiB”。首次恢复仍有约5GiB整卡跳升，精确分配构成未核对。
+
+每组仅一次三轮观测，不能外推长期稳定性，也不直接更改默认开关。最新handoff只有这次对照，尚无销毁路径完整六场景的结果。下一轮见“内部执行 Agent：销毁路径完整故障回归”。
 
 ## 2026-12-09 来源报告：锁修复通过，HCCL显存增长仍需处理（历史）
 
@@ -284,6 +297,8 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
   git pull --ff-only https://github.com/whisky286/sglang.git parallel-capacity-recovery
   HCCL_DESTROY_DIR="artifacts/npu_ft/hccl-destroy-all-$(date +%Y%m%d-%H%M%S)-$$"
   mkdir -p "$HCCL_DESTROY_DIR"
+  # 外层保存控制台和版本；验收入口自行创建尚不存在的run子目录。
+  HCCL_DESTROY_RUN_DIR="$HCCL_DESTROY_DIR/run"
   exec > >(tee "$HCCL_DESTROY_DIR/console.log") 2>&1
   printf 'HCCL_DESTROY_DIR=%s\n' "$HCCL_DESTROY_DIR"
   date --iso-8601=seconds | tee "$HCCL_DESTROY_DIR/start-time.txt"
@@ -302,15 +317,15 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
   FT_REQUEST_TIMEOUT=900 FT_PREPARE_TIMEOUT=20 FT_CLEANUP_TIMEOUT=630 \
   bash test/manual/ep/run_npu_ft_bench.sh reliability \
     --case all --repeat-cycles 3 --rounds 2 \
-    --output "$HCCL_DESTROY_DIR"
+    --output "$HCCL_DESTROY_RUN_DIR"
   jq '{run:input_filename,resource_growth:.resource_growth}' \
-    "$HCCL_DESTROY_DIR"/reliability-*-repeat/summary.json |
+    "$HCCL_DESTROY_RUN_DIR"/reliability-*-repeat/summary.json |
     tee "$HCCL_DESTROY_DIR/resource-growth.jsonl"
-  jq -e '
+  jq -s -e '
     ([.. | objects | select(has("schedulers")) | .schedulers[]] | length > 0)
     and all(.. | objects | select(has("schedulers")) | .schedulers[];
       .retired_hccl_groups == 0 and .resource_cleanup_error == null)
-  ' "$HCCL_DESTROY_DIR"/reliability-*/summary.json |
+  ' "$HCCL_DESTROY_RUN_DIR"/reliability-*/summary.json |
     tee "$HCCL_DESTROY_DIR/hccl-destroy-check.txt"
   if grep -R -nE 'HcclCommDestroy|NPU FT retired resource cleanup failed' \
     --include='server.log' "$HCCL_DESTROY_DIR"; then
@@ -321,7 +336,7 @@ bash test/manual/ep/run_npu_ft_bench.sh reliability \
 )
 ```
 
-预期根汇总为六类两轮12/12 PASS；normal准备期间输出、接入和1536-token长流检查通过，repeat每轮四卡恢复健康且仅rank1换PID，joiner-exit/timeout/cancel旧准备失效后同服务可再次补卡，survivor-fault最终rank0/3健康两卡。所有出现的资源快照均需退休HCCL为0且无清理错误；两组repeat还需列出rank0/2/3逐阶段HBM、同PID首末增量、线程/RSS/FD，并核对原始npu-smi。功能success和计数归零仍不能单独证明原生显存完全释放。
+外层目录保存控制台、版本和最终检查输出，实际验收结果在`run/`子目录；验收入口要求`--output`目录事先不存在，不能先创建`run/`。预期`run/summary.json`为六类两轮12/12 PASS；normal准备期间输出、接入和1536-token长流检查通过，repeat每轮四卡恢复健康且仅rank1换PID，joiner-exit/timeout/cancel旧准备失效后同服务可再次补卡，survivor-fault最终rank0/3健康两卡。所有出现的资源快照均需退休HCCL为0且无清理错误；两组repeat还需列出rank0/2/3逐阶段HBM、同PID首末增量、线程/RSS/FD，并核对原始npu-smi。功能success和计数归零仍不能单独证明原生显存完全释放。
 
 执行完成后，将结果提交到[sglang-handoff](https://github.com/whisky286/sglang-handoff)的`validation/<实际日期>-hccl-destroy-all/`。`REPORT.md`必须写明实际HEAD和差异、完整命令、开始/结束时间、退出状态、12个场景的实际终态、repeat显存与资源增量、HCCL销毁计数和错误、请求终态、切换/输出间隔，以及最终显存不均衡是否仍存在。附上整个`hccl-destroy-all-*`目录或完整证据分卷，包括控制台、原始`/proc`、npu-smi、inspect、PID、server.log、SSE、summary和版本环境；失败或未完成项如实标注，不把补跑写成一次完整通过。完整回归通过后再由本机分析是否改默认值；本机不直接根据单次repeat改默认。
 
